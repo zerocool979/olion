@@ -1,0 +1,34 @@
+# CODEOWNERS untuk OLION.
+# Owner saat ini memakai handle repository @zerocool979 sebagai pengganti
+# sementara sampai handle GitHub Person 1/2/3 yang sebenarnya ditentukan.
+# Jangan mengubah .github/workflows tanpa koordinasi terpisah.
+
+# ── Default ───────────────────────────────────────────────────────────────────
+* @zerocool979
+
+# ── Person 1: backend Go, kontrak, dan dokumen teknis ─────────────────────────
+/services/ @zerocool979
+/pkg/ @zerocool979
+/db/ @zerocool979
+/contracts/ @zerocool979
+/docs/architecture.md @zerocool979
+/docs/deployment.md @zerocool979
+/docs/migration-assessment.md @zerocool979
+/README.md @zerocool979
+/.env.example @zerocool979
+/CODEOWNERS @zerocool979
+/docker-compose.yml @zerocool979
+/go.mod @zerocool979
+/go.sum @zerocool979
+/tests/ @zerocool979
+
+# ── Person 2: analytics (pending di Phase 0) ─────────────────────────────────
+# Rute /api/v1/analytics/* di public.v1.yaml ditandai x-contract-owner: person-2.
+# Belum ada direktori service; atur ulang bila Person 2 menambahkannya.
+/services/analytics*/ @zerocool979
+
+# ── Person 3: frontend ───────────────────────────────────────────────────────
+/apps/web/ @zerocool979
+
+# ── Arsip ────────────────────────────────────────────────────────────────────
+/legacy/ @zerocool979

@@ -1,0 +1,454 @@
+openapi: 3.1.0
+info:
+  title: OLION Internal Content API
+  version: 1.0.0
+  summary: Dua endpoint internal Discussion untuk Moderation.
+  description: |
+    Kontrak ini hanya mencakup dua endpoint yang benar-benar terdaftar di
+    `Handler.InternalRouter` pada `services/discussion/handlers.go`. Keduanya
+    berjalan pada listener internal Discussion (bawaan `:8092`,
+    `DISCUSSION_INTERNAL_ADDR`), **tidak pernah dirutekan melalui API Gateway**.
+    Gateway secara eksplisit menolak semua jalur `/internal` sebelum CORS atau
+    proxy (`gateway.rejectInternal`) dan menghapus header `X-Internal-Key` dari
+    semua permintaan publik yang diteruskannya.
+
+    Pemanggil satu-satunya adalah `moderation-service` melalui
+    `services/moderation/discussion_client.go`. Autentikasi memakai header
+    `X-Internal-Key` yang dibandingkan dengan `subtle.ConstantTimeCompare`;
+    JWT publik tidak berlaku di sini. Urutan operasi moderasi: terapkan
+    visibilitas melalui endpoint ini terlebih dahulu, baru catat aksi dan event
+    di schema `moderation` (D-09).
+
+    Semua field memakai `snake_case`; waktu UTC ISO 8601 dengan milidetik dan
+    akhiran `Z`. Semua respons sukses memakai envelope `data`/`meta`, dan semua
+    kegagalan memakai envelope `error` dengan pesan berbahasa Indonesia.
+  license:
+    name: internal
+servers:
+  - url: http://discussion:8092
+    description: Listener internal Discussion Service (jaringan privat).
+  - url: http://localhost:8092
+    description: Listener internal untuk pengembangan lokal.
+tags:
+  - name: Internal Content
+    description: Hanya untuk Moderation Service; bukan API publik.
+security:
+  - internalKey: []
+paths:
+  /internal/v1/content/{target_type}/{target_id}:
+    get:
+      operationId: getInternalContent
+      tags: [Internal Content]
+      summary: Ambil snapshot konten untuk keperluan pelaporan.
+      description: |
+        Mengembalikan bukti keberadaan konten, `author_ref`, dan cuplikan teks
+        maksimal 280 karakter dari judul + isi (diskusi) atau isi (komentar).
+        Kaca mata moderator tidak dipakai di sini: endpoint internal hanya
+        menolak konten yang sudah di-soft-delete. Role/RBAC JWT **tidak**
+        dinilai; akses dikendalikan sepenuhnya oleh `X-Internal-Key`.
+        `target_type` harus `DISCUSSION` atau `COMMENT` huruf besar; huruf
+        kecil dinormalisasi oleh service. `target_id` harus UUID.
+      parameters:
+        - $ref: '#/components/parameters/TargetType'
+        - $ref: '#/components/parameters/TargetId'
+        - $ref: '#/components/parameters/RequestIdHeader'
+        - $ref: '#/components/parameters/TraceParentHeader'
+      responses:
+        '200':
+          description: Snapshot konten ditemukan.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+            X-Trace-Id:
+              $ref: '#/components/headers/X-Trace-Id'
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/ContentSnapshot'
+                    required: [data]
+              examples:
+                snapshot:
+                  value:
+                    data:
+                      target_type: DISCUSSION
+                      target_id: 018f9f0a-7c11-7a1e-8b2c-5a9d0c21e7b4
+                      author_ref: act_abcdefghijklmnopqrstuvwxyz
+                      excerpt: Bagaimana memilih jumlah partisi Kafka...
+                      is_hidden: false
+                    meta:
+                      request_id: 018f9f0a-7c11-7a1e-8b2c-5a9d0c21e7b5
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /internal/v1/content/{target_type}/{target_id}/visibility:
+    put:
+      operationId: setInternalContentVisibility
+      tags: [Internal Content]
+      summary: Terapkan hide/unhide konten berdasarkan perintah Moderation.
+      description: |
+        Mengubah `is_hidden` pada baris `discussion.discussions` atau
+        `discussion.comments`. `action_id` wajib UUID dan disimpan sebagai
+        `hidden_by_action_id` saat `hidden=true`, sehingga pemanggilan ulang
+        untuk aksi yang sama menghasilkan keadaan akhir yang sama (konvergen).
+        Endpoint ini tidak menulis ke schema `moderation` dan tidak mempublikas
+        event; Moderation Service yang melakukan kedua hal itu setelah PUT
+        berhasil. Tidak ada `Idempotency-Key` HTTP pada M1.
+      parameters:
+        - $ref: '#/components/parameters/TargetType'
+        - $ref: '#/components/parameters/TargetId'
+        - $ref: '#/components/parameters/RequestIdHeader'
+        - $ref: '#/components/parameters/TraceParentHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VisibilityRequest'
+            examples:
+              hide:
+                value:
+                  hidden: true
+                  action_id: 018f9f0a-7c11-7a1e-8b2c-5a9d0c21e7c0
+      responses:
+        '200':
+          description: Visibilitas berhasil diterapkan (atau sudah dalam keadaan itu).
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+            X-Trace-Id:
+              $ref: '#/components/headers/X-Trace-Id'
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/VisibilityResult'
+                    required: [data]
+              examples:
+                applied:
+                  value:
+                    data:
+                      target_type: DISCUSSION
+                      target_id: 018f9f0a-7c11-7a1e-8b2c-5a9d0c21e7b4
+                      is_hidden: true
+                      action_id: 018f9f0a-7c11-7a1e-8b2c-5a9d0c21e7c0
+                    meta:
+                      request_id: 018f9f0a-7c11-7a1e-8b2c-5a9d0c21e7b6
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+components:
+  securitySchemes:
+    internalKey:
+      type: apiKey
+      in: header
+      name: X-Internal-Key
+      description: |
+        Kunci bersama antara Moderation Service dan listener internal Discussion.
+        Tidak diterima di Gateway; tidak pernah dikirim ke klien publik.
+  parameters:
+    TargetType:
+      name: target_type
+      in: path
+      required: true
+      description: Jenis konten; dinormalisasi menjadi huruf besar oleh service.
+      schema:
+        type: string
+        enum: [DISCUSSION, COMMENT]
+    TargetId:
+      name: target_id
+      in: path
+      required: true
+      description: UUID konten.
+      schema:
+        type: string
+        format: uuid
+    RequestIdHeader:
+      name: X-Request-Id
+      in: header
+      required: false
+      description: UUID request; dibuat bila tidak ada atau tidak valid.
+      schema:
+        type: string
+        format: uuid
+    TraceParentHeader:
+      name: Traceparent
+      in: header
+      required: false
+      description: W3C traceparent `00-<32 hex>-<16 hex>-<2 hex>`; dibuat bila tidak ada/tidak valid.
+      schema:
+        type: string
+        pattern: '^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$'
+  headers:
+    X-Request-Id:
+      description: UUID request yang dipakai juga di `meta.request_id` dan `error.request_id`.
+      schema:
+        type: string
+        format: uuid
+    X-Trace-Id:
+      description: 32 karakter heksadesimal W3C trace id, dipakai juga di `error.trace_id`.
+      schema:
+        type: string
+        pattern: '^[0-9a-f]{32}$'
+  schemas:
+    SuccessEnvelope:
+      type: object
+      additionalProperties: false
+      required: [data, meta]
+      properties:
+        data:
+          description: Isi respons; skema konkret ditentukan oleh operasi.
+        meta:
+          $ref: '#/components/schemas/Meta'
+    Meta:
+      type: object
+      additionalProperties: false
+      required: [request_id]
+      properties:
+        request_id:
+          type: string
+          format: uuid
+        refresh_required:
+          type: boolean
+          description: Hanya dipakai endpoint publik ganti pseudonim; tidak muncul di sini.
+        page:
+          $ref: '#/components/schemas/Page'
+    Page:
+      type: object
+      additionalProperties: false
+      required: [limit, has_more]
+      properties:
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 50
+          default: 20
+        next_cursor:
+          type: string
+          description: Kursor opak base64url; tidak ada bila `has_more=false`.
+        has_more:
+          type: boolean
+    ErrorEnvelope:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          $ref: '#/components/schemas/ErrorDetail'
+    ErrorDetail:
+      type: object
+      additionalProperties: false
+      required: [code, message, request_id, trace_id]
+      properties:
+        code:
+          $ref: '#/components/schemas/ErrorCode'
+        message:
+          type: string
+          description: Pesan berbahasa Indonesia untuk pengguna; tanpa stack trace atau pesan DB.
+        details:
+          type: array
+          items:
+            $ref: '#/components/schemas/FieldError'
+        request_id:
+          type: string
+          format: uuid
+        trace_id:
+          type: string
+          pattern: '^[0-9a-f]{32}$'
+    FieldError:
+      type: object
+      additionalProperties: false
+      required: [field, issue, message]
+      properties:
+        field:
+          type: string
+        issue:
+          type: string
+        message:
+          type: string
+        available_at:
+          type: string
+          description: Hanya untuk `PSEUDONYM_COOLDOWN`.
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z$'
+    ErrorCode:
+      type: string
+      description: Konstanta mesin dari `pkg/httpx/envelope.go`.
+      enum:
+        - BAD_REQUEST
+        - VALIDATION_FAILED
+        - INVALID_CREDENTIALS
+        - UNAUTHENTICATED
+        - TOKEN_EXPIRED
+        - FORBIDDEN
+        - EMAIL_NOT_VERIFIED
+        - ACCOUNT_DISABLED
+        - NOT_FOUND
+        - CONFLICT
+        - PSEUDONYM_TAKEN
+        - PSEUDONYM_COOLDOWN
+        - DUPLICATE_REPORT
+        - ALREADY_RESOLVED
+        - RATE_LIMITED
+        - UPSTREAM_UNAVAILABLE
+        - INTERNAL
+    ContentSnapshot:
+      type: object
+      additionalProperties: false
+      required: [target_type, target_id, author_ref, excerpt, is_hidden]
+      properties:
+        target_type:
+          $ref: '#/components/schemas/TargetType'
+        target_id:
+          type: string
+          format: uuid
+        author_ref:
+          type: string
+          pattern: '^act_[a-z2-7]{26}$'
+          description: Referensi pseudonim pelaku; bukan email atau user ID.
+        excerpt:
+          type: string
+          maxLength: 280
+        is_hidden:
+          type: boolean
+    VisibilityRequest:
+      type: object
+      additionalProperties: false
+      required: [hidden, action_id]
+      properties:
+        hidden:
+          type: boolean
+        action_id:
+          type: string
+          format: uuid
+          description: ID aksi moderasi; harus UUID dan dipakai sebagai penanda audit/idempotensi.
+    VisibilityResult:
+      type: object
+      additionalProperties: false
+      required: [target_type, target_id, is_hidden, action_id]
+      properties:
+        target_type:
+          $ref: '#/components/schemas/TargetType'
+        target_id:
+          type: string
+          format: uuid
+        is_hidden:
+          type: boolean
+        action_id:
+          type: string
+          format: uuid
+    TargetType:
+      type: string
+      enum: [DISCUSSION, COMMENT]
+  responses:
+    BadRequest:
+      description: Body JSON rusak, field tidak dikenal, atau content type salah.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: BAD_REQUEST
+              message: Body JSON tidak valid.
+              request_id: 018f9f0a-7c11-7a1e-8b2c-5a9d0c21e7b5
+              trace_id: 4bf92f3577b34da6a3ce929d0e0e4736
+    Unauthenticated:
+      description: '`X-Internal-Key` tidak ada atau tidak cocok (`UNAUTHENTICATED`).'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: UNAUTHENTICATED
+              message: Internal key tidak valid.
+              request_id: 018f9f0a-7c11-7a1e-8b2c-5a9d0c21e7b5
+              trace_id: 4bf92f3577b34da6a3ce929d0e0e4736
+    NotFound:
+      description: Konten tidak ada atau sudah dihapus (`NOT_FOUND`).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: NOT_FOUND
+              message: Konten tidak ditemukan.
+              request_id: 018f9f0a-7c11-7a1e-8b2c-5a9d0c21e7b5
+              trace_id: 4bf92f3577b34da6a3ce929d0e0e4736
+    BodyTooLarge:
+      description: Body melebihi 64 KB (`BAD_REQUEST`, HTTP 413).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: BAD_REQUEST
+              message: Ukuran body melebihi 64 KB.
+              request_id: 018f9f0a-7c11-7a1e-8b2c-5a9d0c21e7b5
+              trace_id: 4bf92f3577b34da6a3ce929d0e0e4736
+    UnsupportedMediaType:
+      description: Content-Type bukan application/json (`BAD_REQUEST`, HTTP 415).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: BAD_REQUEST
+              message: Content-Type harus application/json.
+              request_id: 018f9f0a-7c11-7a1e-8b2c-5a9d0c21e7b5
+              trace_id: 4bf92f3577b34da6a3ce929d0e0e4736
+    ValidationFailed:
+      description: Field tidak valid (`VALIDATION_FAILED`).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: VALIDATION_FAILED
+              message: Permintaan tidak valid.
+              details:
+                - field: target_type
+                  issue: INVALID
+                  message: target_type harus DISCUSSION atau COMMENT.
+              request_id: 018f9f0a-7c11-7a1e-8b2c-5a9d0c21e7b5
+              trace_id: 4bf92f3577b34da6a3ce929d0e0e4736
+    InternalError:
+      description: Kesalahan internal (`INTERNAL`); cause tidak pernah diserialisasi.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: INTERNAL
+              message: Terjadi kesalahan internal. Silakan coba lagi.
+              request_id: 018f9f0a-7c11-7a1e-8b2c-5a9d0c21e7b5
+              trace_id: 4bf92f3577b34da6a3ce929d0e0e4736

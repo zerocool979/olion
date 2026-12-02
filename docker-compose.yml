@@ -1,0 +1,453 @@
+# Local development stack for the Person 1 Go services.
+#
+# Before `docker compose up`, copy the separate .env.example to .env and set:
+#   POSTGRES_PASSWORD, AUTH_DB_PASSWORD, DISCUSSION_DB_PASSWORD,
+#   MODERATION_DB_PASSWORD, OUTBOX_DB_PASSWORD, INTERNAL_API_KEY (>= 32 chars)
+# No secret values are stored in this file: ${VAR:?...} requires them from .env.
+# URL-encode passwords if they contain characters reserved in postgres:// URLs.
+#
+# Roles bootstrap is performed once by db-bootstrap using
+# db/operational/roles/roles.sql (run as POSTGRES_USER, the superuser).
+# Equivalent manual command:
+#   psql "$ADMIN_DATABASE_URL" -v auth_password="$AUTH_DB_PASSWORD" \
+#     -v discussion_password="$DISCUSSION_DB_PASSWORD" \
+#     -v moderation_password="$MODERATION_DB_PASSWORD" \
+#     -v outbox_password="$OUTBOX_DB_PASSWORD" \
+#     -f db/operational/roles/roles.sql
+#
+# Only gateway publishes a host port. Auth, Discussion, Moderation and the
+# outbox publisher are reachable exclusively on the `olion` Docker network.
+# Discussion listens on 8082 (public) and 8092 (internal). 8092 is never
+# published to the host and is never routed through the gateway; only
+# Moderation uses it via DISCUSSION_INTERNAL_URL=http://discussion:8092.
+#
+# Topic contract is unchanged: olion.domain.events.v1 and
+# olion.system.logs.v1. Redpanda auto-creates them for local development.
+
+name: olion-local
+
+x-common-env: &common-env
+  APP_ENV: development
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  KAFKA_BROKERS: ${KAFKA_BROKERS:-redpanda:9092}
+  KAFKA_LOG_TOPIC: ${KAFKA_LOG_TOPIC:-olion.system.logs.v1}
+  JWT_ISSUER: ${JWT_ISSUER:-olion-auth}
+  JWT_AUDIENCE: ${JWT_AUDIENCE:-olion-api}
+
+x-admin-dsn: &admin_dsn "postgres://${POSTGRES_USER:-olion_admin}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-olion_ops}?sslmode=disable"
+x-admin-dsn-auth: &admin_dsn_auth "postgres://${POSTGRES_USER:-olion_admin}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-olion_ops}?sslmode=disable&x-migrations-table=auth_schema_migrations"
+x-admin-dsn-discussion: &admin_dsn_discussion "postgres://${POSTGRES_USER:-olion_admin}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-olion_ops}?sslmode=disable&x-migrations-table=discussion_schema_migrations"
+x-admin-dsn-moderation: &admin_dsn_moderation "postgres://${POSTGRES_USER:-olion_admin}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-olion_ops}?sslmode=disable&x-migrations-table=moderation_schema_migrations"
+x-auth-dsn: &auth_dsn "postgres://auth_svc:${AUTH_DB_PASSWORD:?set AUTH_DB_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-olion_ops}?sslmode=disable"
+x-discussion-dsn: &discussion_dsn "postgres://discussion_svc:${DISCUSSION_DB_PASSWORD:?set DISCUSSION_DB_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-olion_ops}?sslmode=disable"
+x-moderation-dsn: &moderation_dsn "postgres://moderation_svc:${MODERATION_DB_PASSWORD:?set MODERATION_DB_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-olion_ops}?sslmode=disable"
+x-outbox-dsn: &outbox_dsn "postgres://outbox_pub:${OUTBOX_DB_PASSWORD:?set OUTBOX_DB_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-olion_ops}?sslmode=disable"
+
+x-service-healthcheck: &service-healthcheck
+  test: ["CMD", "/usr/local/bin/healthcheck"]
+  interval: 10s
+  timeout: 5s
+  retries: 12
+  start_period: 20s
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-olion_ops}
+      POSTGRES_USER: ${POSTGRES_USER:-olion_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    networks: [olion]
+    restart: unless-stopped
+
+  redpanda:
+    image: redpandadata/redpanda:v24.2.10
+    command:
+      - redpanda
+      - start
+      - --kafka-addr
+      - internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr
+      - internal://redpanda:9092,external://localhost:19092
+      - --pandaproxy-addr
+      - internal://0.0.0.0:8082,external://0.0.0.0:18082
+      - --advertise-pandaproxy-addr
+      - internal://redpanda:8082,external://localhost:18082
+      - --schema-registry-addr
+      - internal://0.0.0.0:8081,external://0.0.0.0:18081
+      - --rpc-addr
+      - redpanda:33145
+      - --advertise-rpc-addr
+      - redpanda:33145
+      - --mode
+      - dev-container
+      - --smp
+      - "1"
+      - --default-log-level
+      - warn
+    volumes:
+      - redpanda-data:/var/lib/redpanda/data
+      - ./infra/kafka:/infra/kafka:ro
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster info --brokers 127.0.0.1:9092 >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+    networks: [olion]
+    restart: unless-stopped
+
+  kafka-init:
+    image: redpandadata/redpanda:v24.2.10
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    volumes:
+      - ./infra/kafka:/infra/kafka:ro
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+    entrypoint: ["/bin/bash", "/infra/kafka/topics.sh"]
+    networks: [olion]
+    restart: "no"
+
+  db-bootstrap:
+    image: postgres:16-alpine
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      ADMIN_DATABASE_URL: *admin_dsn
+      AUTH_DB_PASSWORD: ${AUTH_DB_PASSWORD:?set AUTH_DB_PASSWORD in .env}
+      DISCUSSION_DB_PASSWORD: ${DISCUSSION_DB_PASSWORD:?set DISCUSSION_DB_PASSWORD in .env}
+      MODERATION_DB_PASSWORD: ${MODERATION_DB_PASSWORD:?set MODERATION_DB_PASSWORD in .env}
+      OUTBOX_DB_PASSWORD: ${OUTBOX_DB_PASSWORD:?set OUTBOX_DB_PASSWORD in .env}
+    volumes:
+      - ./db/operational/roles/roles.sql:/bootstrap/roles.sql:ro
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        psql "$$ADMIN_DATABASE_URL" \
+          -v auth_password="$$AUTH_DB_PASSWORD" \
+          -v discussion_password="$$DISCUSSION_DB_PASSWORD" \
+          -v moderation_password="$$MODERATION_DB_PASSWORD" \
+          -v outbox_password="$$OUTBOX_DB_PASSWORD" \
+          -f /bootstrap/roles.sql
+    restart: "no"
+    networks: [olion]
+
+  migrate-auth:
+    image: migrate/migrate:v4.18.3
+    depends_on:
+      db-bootstrap:
+        condition: service_completed_successfully
+    volumes:
+      - ./db/operational/migrations:/migrations:ro
+    entrypoint: ["migrate"]
+    command: ["-path", "/migrations/auth", "-database", *admin_dsn_auth, "up"]
+    restart: "no"
+    networks: [olion]
+
+  migrate-discussion:
+    image: migrate/migrate:v4.18.3
+    depends_on:
+      migrate-auth:
+        condition: service_completed_successfully
+    volumes:
+      - ./db/operational/migrations:/migrations:ro
+    entrypoint: ["migrate"]
+    command: ["-path", "/migrations/discussion", "-database", *admin_dsn_discussion, "up"]
+    restart: "no"
+    networks: [olion]
+
+  migrate-moderation:
+    image: migrate/migrate:v4.18.3
+    depends_on:
+      migrate-discussion:
+        condition: service_completed_successfully
+    volumes:
+      - ./db/operational/migrations:/migrations:ro
+    entrypoint: ["migrate"]
+    command: ["-path", "/migrations/moderation", "-database", *admin_dsn_moderation, "up"]
+    restart: "no"
+    networks: [olion]
+
+  db-seed:
+    image: postgres:16-alpine
+    depends_on:
+      migrate-moderation:
+        condition: service_completed_successfully
+    environment:
+      ADMIN_DATABASE_URL: *admin_dsn
+    volumes:
+      - ./db/operational/seed:/seed:ro
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        psql "$$ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 -f /seed/000001_categories.sql
+    restart: "no"
+    networks: [olion]
+
+  auth:
+    build:
+      context: .
+      dockerfile: services/auth/Dockerfile
+    image: olion-auth:dev
+    environment:
+      <<: *common-env
+      AUTH_HTTP_ADDR: :8081
+      AUTH_DATABASE_URL: *auth_dsn
+      AUTH_DB_MAX_CONNS: ${AUTH_DB_MAX_CONNS:-10}
+      HEALTHCHECK_URL: http://127.0.0.1:8081/readyz
+      JWT_KEY_ID: ${JWT_KEY_ID:-olion-2026-11}
+      JWT_PRIVATE_KEY_PEM: ${JWT_PRIVATE_KEY_PEM:-}
+      JWT_PRIVATE_KEY_FILE: ${JWT_PRIVATE_KEY_FILE:-}
+      JWT_ACCESS_TTL: ${JWT_ACCESS_TTL:-15m}
+      REFRESH_TTL: ${REFRESH_TTL:-168h}
+      ACTOR_REF_SECRET: ${ACTOR_REF_SECRET:-}
+      ACTOR_REF_SECRET_FILE: ${ACTOR_REF_SECRET_FILE:-}
+      BCRYPT_COST: ${BCRYPT_COST:-12}
+      PSEUDONYM_COOLDOWN: ${PSEUDONYM_COOLDOWN:-720h}
+      REFRESH_COOKIE_NAME: ${REFRESH_COOKIE_NAME:-olion_rt}
+      REFRESH_COOKIE_PATH: ${REFRESH_COOKIE_PATH:-/api/v1/auth}
+      REFRESH_COOKIE_DOMAIN: ${REFRESH_COOKIE_DOMAIN:-}
+      REFRESH_COOKIE_SECURE: ${REFRESH_COOKIE_SECURE:-false}
+      APP_BASE_URL: ${APP_BASE_URL:-http://localhost:3000}
+      MAIL_TRANSPORT: ${MAIL_TRANSPORT:-file}
+      MAIL_DIR: /tmp/.mail
+      SMTP_ADDR: ${SMTP_ADDR:-}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-no-reply@olion.local}
+    depends_on:
+      db-seed:
+        condition: service_completed_successfully
+      redpanda:
+        condition: service_healthy
+    healthcheck: *service-healthcheck
+    networks: [olion]
+    restart: unless-stopped
+
+  discussion:
+    build:
+      context: .
+      dockerfile: services/discussion/Dockerfile
+    image: olion-discussion:dev
+    environment:
+      <<: *common-env
+      DISCUSSION_HTTP_ADDR: :8082
+      DISCUSSION_INTERNAL_ADDR: :8092
+      DISCUSSION_DATABASE_URL: *discussion_dsn
+      DISCUSSION_DB_MAX_CONNS: ${DISCUSSION_DB_MAX_CONNS:-10}
+      HEALTHCHECK_URL: http://127.0.0.1:8082/readyz
+      AUTH_JWKS_URL: ${AUTH_JWKS_URL:-http://auth:8081/.well-known/jwks.json}
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY:?set INTERNAL_API_KEY in .env (min 32 chars)}
+      REQUEST_TIMEOUT: ${REQUEST_TIMEOUT:-10s}
+    expose:
+      - "8082"
+      - "8092"
+    depends_on:
+      db-seed:
+        condition: service_completed_successfully
+      redpanda:
+        condition: service_healthy
+      auth:
+        condition: service_healthy
+    healthcheck: *service-healthcheck
+    networks: [olion]
+    restart: unless-stopped
+
+  moderation:
+    build:
+      context: .
+      dockerfile: services/moderation/Dockerfile
+    image: olion-moderation:dev
+    environment:
+      <<: *common-env
+      MODERATION_HTTP_ADDR: :8083
+      MODERATION_DATABASE_URL: *moderation_dsn
+      MODERATION_DB_MAX_CONNS: ${MODERATION_DB_MAX_CONNS:-10}
+      HEALTHCHECK_URL: http://127.0.0.1:8083/readyz
+      AUTH_JWKS_URL: ${AUTH_JWKS_URL:-http://auth:8081/.well-known/jwks.json}
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY:?set INTERNAL_API_KEY in .env (min 32 chars)}
+      DISCUSSION_INTERNAL_URL: http://discussion:8092
+      DISCUSSION_TIMEOUT: ${DISCUSSION_TIMEOUT:-5s}
+    depends_on:
+      db-seed:
+        condition: service_completed_successfully
+      redpanda:
+        condition: service_healthy
+      auth:
+        condition: service_healthy
+      discussion:
+        condition: service_healthy
+    healthcheck: *service-healthcheck
+    networks: [olion]
+    restart: unless-stopped
+
+  outbox-publisher:
+    build:
+      context: .
+      dockerfile: services/outbox-publisher/Dockerfile
+    image: olion-outbox-publisher:dev
+    environment:
+      <<: *common-env
+      OUTBOX_HTTP_ADDR: :8085
+      OUTBOX_DATABASE_URL: *outbox_dsn
+      HEALTHCHECK_URL: http://127.0.0.1:8085/readyz
+      OUTBOX_DB_MAX_CONN: ${OUTBOX_DB_MAX_CONN:-8}
+      OUTBOX_BATCH_SIZE: ${OUTBOX_BATCH_SIZE:-100}
+      OUTBOX_POLL_INTERVAL: ${OUTBOX_POLL_INTERVAL:-200ms}
+      OUTBOX_BASE_BACKOFF: ${OUTBOX_BASE_BACKOFF:-200ms}
+      OUTBOX_MAX_BACKOFF: ${OUTBOX_MAX_BACKOFF:-30s}
+      KAFKA_TOPIC: ${KAFKA_TOPIC:-olion.domain.events.v1}
+    depends_on:
+      db-seed:
+        condition: service_completed_successfully
+      redpanda:
+        condition: service_healthy
+    healthcheck: *service-healthcheck
+    networks: [olion]
+    restart: unless-stopped
+
+  analytics-postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${ANALYTICS_POSTGRES_DB:-olion_analytics}
+      POSTGRES_USER: ${ANALYTICS_POSTGRES_USER:-olion_analytics_admin}
+      POSTGRES_PASSWORD: ${ANALYTICS_POSTGRES_PASSWORD:?set ANALYTICS_POSTGRES_PASSWORD in .env}
+    ports:
+      - "5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${ANALYTICS_POSTGRES_USER:-olion_analytics_admin} -d ${ANALYTICS_POSTGRES_DB:-olion_analytics}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    volumes:
+      - analytics-pgdata:/var/lib/postgresql/data
+    networks: [olion]
+    restart: unless-stopped
+
+  analytics-migrate:
+    image: postgres:16-alpine
+    depends_on:
+      analytics-postgres:
+        condition: service_healthy
+    environment:
+      PGHOST: analytics-postgres
+      PGPORT: "5432"
+      PGUSER: ${ANALYTICS_POSTGRES_USER:-olion_analytics_admin}
+      PGPASSWORD: ${ANALYTICS_POSTGRES_PASSWORD:?set ANALYTICS_POSTGRES_PASSWORD in .env}
+      PGDATABASE: ${ANALYTICS_POSTGRES_DB:-olion_analytics}
+      ANALYTICS_WRITER_DB_PASSWORD: ${ANALYTICS_WRITER_DB_PASSWORD:?set ANALYTICS_WRITER_DB_PASSWORD in .env}
+      ANALYTICS_READER_DB_PASSWORD: ${ANALYTICS_READER_DB_PASSWORD:?set ANALYTICS_READER_DB_PASSWORD in .env}
+    volumes:
+      - ./db/analytics:/db/analytics:ro
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        psql -v ON_ERROR_STOP=1 -f /db/analytics/migrations/000001_init.up.sql
+        psql -v ON_ERROR_STOP=1           -v analytics_writer_password="$ANALYTICS_WRITER_DB_PASSWORD"           -v analytics_reader_password="$ANALYTICS_READER_DB_PASSWORD"           -f /db/analytics/roles/roles.sql
+    networks: [olion]
+    restart: "no"
+
+  analytics-processor:
+    build:
+      context: ./analytics/processor
+      dockerfile: Dockerfile
+    image: olion-analytics-processor:dev
+    environment:
+      ANALYTICS_DATABASE_URL: jdbc:postgresql://analytics-postgres:5432/${ANALYTICS_POSTGRES_DB:-olion_analytics}
+      ANALYTICS_DB_USER: analytics_writer
+      ANALYTICS_DB_PASSWORD: ${ANALYTICS_WRITER_DB_PASSWORD:?set ANALYTICS_WRITER_DB_PASSWORD in .env}
+      KAFKA_BROKERS: ${KAFKA_BROKERS:-redpanda:9092}
+      KAFKA_TOPIC: ${KAFKA_TOPIC:-olion.domain.events.v1}
+      KAFKA_DLQ_TOPIC: ${KAFKA_DLQ_TOPIC:-olion.domain.events.dlq.v1}
+      KAFKA_LOG_TOPIC: ${KAFKA_LOG_TOPIC:-olion.system.logs.v1}
+      KAFKA_LOG_DLQ_TOPIC: ${KAFKA_LOG_DLQ_TOPIC:-olion.system.logs.dlq.v1}
+      ANALYTICS_CONSUMER_GROUP: ${ANALYTICS_CONSUMER_GROUP:-olion-analytics-processor}
+    depends_on:
+      analytics-migrate:
+        condition: service_completed_successfully
+      redpanda:
+        condition: service_healthy
+    networks: [olion]
+    restart: unless-stopped
+
+  analytics-api:
+    build:
+      context: ./analytics/api
+      dockerfile: Dockerfile
+    image: olion-analytics-api:dev
+    environment:
+      ANALYTICS_DATABASE_URL: jdbc:postgresql://analytics-postgres:5432/${ANALYTICS_POSTGRES_DB:-olion_analytics}
+      ANALYTICS_DB_USER: analytics_reader
+      ANALYTICS_DB_PASSWORD: ${ANALYTICS_READER_DB_PASSWORD:?set ANALYTICS_READER_DB_PASSWORD in .env}
+      ANALYTICS_HTTP_PORT: ${ANALYTICS_HTTP_PORT:-8084}
+    ports:
+      - "${ANALYTICS_HTTP_PORT:-8084}:8084"
+    depends_on:
+      analytics-migrate:
+        condition: service_completed_successfully
+    networks: [olion]
+    restart: unless-stopped
+
+  gateway:
+    build:
+      context: .
+      dockerfile: services/gateway/Dockerfile
+    image: olion-gateway:dev
+    environment:
+      <<: *common-env
+      GATEWAY_HTTP_ADDR: :8080
+      HEALTHCHECK_URL: http://127.0.0.1:8080/readyz
+      AUTH_URL: http://auth:8081
+      DISCUSSION_URL: http://discussion:8082
+      MODERATION_URL: http://moderation:8083
+      ANALYTICS_URL: ${ANALYTICS_URL:-http://analytics-api:8084}
+      AUTH_JWKS_URL: ${AUTH_JWKS_URL:-http://auth:8081/.well-known/jwks.json}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:3000}
+      TRUST_PROXY: ${TRUST_PROXY:-false}
+      PROXY_TIMEOUT: ${PROXY_TIMEOUT:-15s}
+      RATE_AUTH_LIMIT: ${RATE_AUTH_LIMIT:-10}
+      RATE_AUTH_WINDOW: ${RATE_AUTH_WINDOW:-15m}
+      RATE_EMAIL_LIMIT: ${RATE_EMAIL_LIMIT:-5}
+      RATE_EMAIL_WINDOW: ${RATE_EMAIL_WINDOW:-15m}
+      RATE_WRITE_LIMIT: ${RATE_WRITE_LIMIT:-30}
+      RATE_WRITE_WINDOW: ${RATE_WRITE_WINDOW:-1m}
+      RATE_SEARCH_LIMIT: ${RATE_SEARCH_LIMIT:-30}
+      RATE_SEARCH_WINDOW: ${RATE_SEARCH_WINDOW:-1m}
+      RATE_READ_LIMIT: ${RATE_READ_LIMIT:-120}
+      RATE_READ_WINDOW: ${RATE_READ_WINDOW:-1m}
+    ports:
+      - "${GATEWAY_PORT:-8080}:8080"
+    depends_on:
+      auth:
+        condition: service_healthy
+      discussion:
+        condition: service_healthy
+      moderation:
+        condition: service_healthy
+      analytics-api:
+        condition: service_started
+    healthcheck: *service-healthcheck
+    networks: [olion]
+    restart: unless-stopped
+
+networks:
+  olion:
+    driver: bridge
+
+volumes:
+  pgdata:
+  redpanda-data:
+  analytics-pgdata:

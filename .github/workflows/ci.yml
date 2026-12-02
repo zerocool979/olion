@@ -1,0 +1,179 @@
+name: Go CI
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: olion-go-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go-checks:
+    name: gofmt / build / vet / test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go 1.24
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: true
+
+      - name: gofmt check
+        shell: bash
+        run: |
+          set -euo pipefail
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "The following files are not gofmt-clean:"
+            echo "$unformatted"
+            exit 1
+          fi
+          echo "gofmt: clean"
+
+      - name: go build ./...
+        run: go build ./...
+
+      - name: go vet ./...
+        run: go vet ./...
+
+      # No golangci-lint binary/config is installed in this repository, so no
+      # linting claim is made here. go vet is the baseline static check.
+      - name: go test ./...
+        run: go test ./...
+
+  integration:
+    name: integration (-tags=integration)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: olion_ops
+          POSTGRES_USER: postgres
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d olion_ops"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      # Ephemeral CI-only DSNs. POSTGRES_HOST_AUTH_METHOD=trust means no real
+      # secret is present. Auth/discussion/tests-database self-skip via
+      # t.Skipf when their DSN is absent; moderation/outbox suites fall back
+      # to a hardcoded olion-postgres host, so this job always sets explicit
+      # DSNs for all suites.
+      ADMIN_DATABASE_URL: postgresql://postgres@127.0.0.1:5432/olion_ops?sslmode=disable
+      TEST_ADMIN_DATABASE_URL: postgresql://postgres@127.0.0.1:5432/olion_ops?sslmode=disable
+      TEST_AUTH_DATABASE_URL: postgresql://auth_svc@127.0.0.1:5432/olion_ops?sslmode=disable
+      TEST_DISCUSSION_DATABASE_URL: postgresql://discussion_svc@127.0.0.1:5432/olion_ops?sslmode=disable
+      TEST_MODERATION_DATABASE_URL: postgresql://moderation_svc@127.0.0.1:5432/olion_ops?sslmode=disable
+      TEST_OUTBOX_DATABASE_URL: postgresql://outbox_pub@127.0.0.1:5432/olion_ops?sslmode=disable
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go 1.24
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: true
+
+      - name: Install SQL tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client
+          go install -tags postgres github.com/golang-migrate/migrate/v4/cmd/migrate@v4.18.3
+          echo "$HOME/go/bin" >> "$GITHUB_PATH"
+
+      - name: Bootstrap roles, migrate up/down/up, seed, SQL sanity
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/go/bin:$PATH"
+
+          # roles.sql must run as the superuser because it creates roles.
+          # Empty passwords are sufficient with trust auth in this CI job.
+          psql "$ADMIN_DATABASE_URL" \
+            -v auth_password='' \
+            -v discussion_password='' \
+            -v moderation_password='' \
+            -v outbox_password='' \
+            -f db/operational/roles/roles.sql
+
+          for schema in auth discussion moderation; do
+            db="${ADMIN_DATABASE_URL}&x-migrations-table=${schema}_schema_migrations"
+            migrate -path "db/operational/migrations/${schema}" -database "$db" up
+            migrate -path "db/operational/migrations/${schema}" -database "$db" down 1
+            migrate -path "db/operational/migrations/${schema}" -database "$db" up
+          done
+
+          psql "$ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 \
+            -f db/operational/seed/000001_categories.sql
+          count="$(psql "$ADMIN_DATABASE_URL" -Atqc 'SELECT count(*) FROM discussion.categories')"
+          if [ "$count" -lt 1 ]; then
+            echo "SQL sanity failed: discussion.categories is empty"
+            exit 1
+          fi
+          echo "SQL sanity: ${count} categories seeded"
+
+      - name: Integration tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${TEST_AUTH_DATABASE_URL:-}" ] && \
+             [ -z "${TEST_DISCUSSION_DATABASE_URL:-}" ] && \
+             [ -z "${TEST_MODERATION_DATABASE_URL:-}" ] && \
+             [ -z "${TEST_OUTBOX_DATABASE_URL:-}" ] && \
+             [ -z "${TEST_ADMIN_DATABASE_URL:-}" ]; then
+            echo "DSNs absent: tagged integration tests will self-skip."
+          else
+            echo "DSNs present: running tagged integration tests."
+          fi
+          go test -count=1 -tags=integration ./...
+
+  config-validation:
+    name: contracts / compose config
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate contracts
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet -r tests/contracts/requirements.txt
+          python3 tests/contracts/validate_contracts.py
+          python3 tests/contracts/check_routes.py
+          python3 tests/contracts/check_env.py
+
+      - name: Validate compose config
+        shell: bash
+        env:
+          # Placeholder values only; no real credentials are stored here.
+          POSTGRES_PASSWORD: ci-placeholder-not-a-secret
+          AUTH_DB_PASSWORD: ci-placeholder-not-a-secret
+          DISCUSSION_DB_PASSWORD: ci-placeholder-not-a-secret
+          MODERATION_DB_PASSWORD: ci-placeholder-not-a-secret
+          OUTBOX_DB_PASSWORD: ci-placeholder-not-a-secret
+          INTERNAL_API_KEY: ci-placeholder-internal-key-at-least-32-chars
+        run: docker compose -f docker-compose.yml config --quiet
