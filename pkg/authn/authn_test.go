@@ -125,7 +125,6 @@ func TestJWKSShape(t *testing.T) {
 	}
 }
 
-
 func TestJWKSProviderFailsClosedWhenStaleKeyRefreshFails(t *testing.T) {
 	key := testKey(t)
 	const kid = "stale-key"
