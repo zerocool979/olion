@@ -8,6 +8,8 @@ import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.kafka.support.Acknowledgment;
 import org.springframework.stereotype.Component;
 
+import java.time.Duration;
+
 @Component
 public class DomainEventConsumer {
     private static final Logger log = LoggerFactory.getLogger(DomainEventConsumer.class);
@@ -39,8 +41,19 @@ public class DomainEventConsumer {
                 EventEnvelope envelope = null;
                 try { envelope = EventEnvelope.parse(raw, new com.fasterxml.jackson.databind.ObjectMapper().registerModule(new com.fasterxml.jackson.datatype.jsr310.JavaTimeModule())); } catch (Exception ignored) {}
                 service.recordLoadFailure(envelope, record.topic(), record.partition(), record.offset(), e);
-            } catch (Exception ignored) {
-                // If we cannot record failure, do not ack - allow retry.
+            } catch (Exception recordFailureError) {
+                // The database is still unavailable. Merely returning without
+                // acking would leave the consumer position advanced and rely on
+                // a rebalance to retry. Nack instead so the container seeks
+                // back to this record and retries after the database recovers.
+                log.warn("failure record not persisted; retrying offset={} partition={} err={}",
+                        record.offset(), record.partition(), recordFailureError.toString());
+                try {
+                    ack.nack(Duration.ofSeconds(2));
+                } catch (Exception nackError) {
+                    log.error("nack failed offset={} partition={} err={}",
+                            record.offset(), record.partition(), nackError.toString());
+                }
                 return;
             }
             dlq.publishDomainDlq(record.topic(), record.key(), raw, "LOAD", "LOAD_ERROR", e.getMessage(), null);

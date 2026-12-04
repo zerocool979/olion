@@ -319,3 +319,56 @@ PASS: all Go checks completed
 - Verifikasi inti PASS: Go build/vet/test+integration, Java unit tests, frontend build, compose config/up, E2E chain, fault injection utama, analytics pipeline smoke compose, frontend API contract smoke.
 - Masih terbatas: eksekusi Testcontainers Java di env ini, full browser E2E CI otomatis, fault matrix Go DB-down terkontrol terpisah, bukti persistence pipeline error saat DB target down, deployment cloud, GitHub push.
 - Tidak ada commit/push/deploy/destructive migration.
+
+---
+
+## 11. Sesi lanjutan 2026-12-03/04 - Testcontainers, fault matrix, DB-down recovery, browser E2E
+
+### Prompt/konteks
+- Melanjutkan checkpoint OLION: menyelesaikan bukti recovery DB-down, memperbarui dokumentasi pengujian secara jujur, dan melaporkan hasil tanpa commit/push/deploy.
+
+### Aksi dan hasil
+
+| Aksi | Hasil | Bukti |
+|---|---|---|
+| Pin Docker API Testcontainers (`docker.api.version=1.44`) + Surefire `api.version`; hapus `testcontainers.properties` | PASS | `mvn clean test`: 16 test, 0 failures/errors/skipped; 4 test Testcontainers berjalan (tidak skipped) |
+| Tambah `DomainEventConsumerTest` | PASS | 4/4 unit test: nack saat DB down, ack saat failure tercatat, accepted, rejected/DLQ |
+| Go fault matrix `services/outbox-publisher/fault_integration_test.go` | PASS | 15/15 test (6 integration + 9 unit), run terakhir `ok ... 0.348s`; dua run sebelumnya juga PASS. Termasuk DB unavailable, koneksi diputus lalu pulih, 4 worker concurrent claims tanpa duplikasi |
+| `tests/analytics-db-down-recovery.ps1` run pertama setelah fix | PASS semua assertion | Baseline `pipeline_errors=30`, lag `0`; DB stop -> lag `2`; DB start -> valid `33d719bb-8176-4bec-896a-edda4f8446e4` diproses tepat sekali, `pipeline_errors=31`, lag `0`; invalid `not-a-json-event-2a92d60b-d106-4cc3-80e0-37d8b35c3de5` ada di pipeline errors + DLQ |
+| Browser E2E Playwright lokal | PASS | `PLAYWRIGHT_CHANNEL=msedge`, build dengan `NEXT_PUBLIC_API_URL=http://localhost:18080/api/v1`; 1 test PASS (29.5s): login -> `/admin/dashboard` -> Analytics, `/api/v1/analytics/overview` 200, kartu metrik tampil |
+| CI YAML + guard | PASS | `yaml.safe_load`: 5 job; `assert_testcontainers_ran.py`: `tests=4 skipped=0 failures=0 errors=0`, exit 0 |
+| Compose config | PASS | `docker compose --env-file <temp> olion-e2e.env config --quiet`, exit 0 |
+| GitHub Actions / push / deploy | NOT RUN / BLOCKED | Tidak ada push/remote terautentikasi; tidak ada kredensial cloud/approval |
+
+### Defect yang ditemukan dan diperbaiki
+- **Gejala:** run DB-down pertama (sebelum fix) gagal pada assertion "valid event is processed after DB recovery". Setelah DB hidup kembali, lag tetap `2` dan event tidak diproses tanpa restart.
+- **Akar masalah:** `DomainEventConsumer` menangkap exception, gagal menulis `recordLoadFailure` ke DB yang sama, lalu `return` tanpa ack. Posisi in-memory consumer sudah maju; record hanya ter-retry setelah rebalance/restart, bukan saat DB pulih.
+- **Perbaikan:** panggil `ack.nack(Duration.ofSeconds(2))` saat failure tidak bisa dipersist, sehingga container seek kembali dan retry in-process. Ditambah 4 unit test di `DomainEventConsumerTest`.
+- **Verifikasi:** rebuild image `olion-analytics-processor:dev`, jalankan ulang skrip; semua assertion PASS tanpa restart processor.
+
+### File ditambah/diubah sesi ini
+- `analytics/processor/pom.xml`
+- `analytics/processor/src/main/java/com/olion/analytics/processor/DomainEventConsumer.java`
+- `analytics/processor/src/test/java/com/olion/analytics/processor/DomainEventConsumerTest.java` (baru)
+- `analytics/processor/src/test/resources/testcontainers.properties` (dihapus)
+- `services/outbox-publisher/fault_integration_test.go` (baru)
+- `tests/analytics-db-down-recovery.ps1`
+- `tests/ci/assert_testcontainers_ran.py` (baru)
+- `apps/web/playwright.config.js` (baru), `apps/web/e2e/admin-analytics.spec.js` (baru)
+- `apps/web/package.json`, `apps/web/package-lock.json`
+- `.github/workflows/ci.yml`
+- `.gitignore`
+- `docs/testing-report.md`
+- `log.md`
+
+### Kendala lingkungan
+- Docker Desktop berhenti beberapa kali di tengah run; perlu restart dan memastikan stack healthy sebelum mengulang.
+- File E2E di OneDrive memiliki atribut reparse point sehingga Playwright tidak menemukannya; dinormalisasi dengan copy/delete/move. Build Next sempat gagal `readlink` pada `.next`; workaround lokal: hapus `.next` lalu build ulang.
+- Host `8080` dipakai Burp Suite; E2E lokal memakai gateway `18080`.
+- Go di host diblokir Windows Application Control; test dijalankan di `golang:1.24-alpine`.
+
+### Status akhir sesi
+- Branch: `feat/person1-backend`; semua perubahan uncommitted/unpushed.
+- PASS: Testcontainers (16/16), Go fault matrix (15/15), DB-down recovery end-to-end, browser E2E lokal, YAML CI, compose config.
+- NOT RUN: GitHub Actions, cloud deployment, commit/push.
+- Tidak ada commit/push/deploy/destructive migration/volume deletion.

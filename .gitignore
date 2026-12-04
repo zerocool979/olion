@@ -80,3 +80,11 @@ backend/uploads
 
 # Maven build artifacts
 **/target/
+
+# Playwright artifacts
+**/test-results/
+**/playwright-report/
+
+# Python bytecode
+__pycache__/
+*.py[cod]

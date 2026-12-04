@@ -425,3 +425,68 @@ Rantai: **Discussion Service → Outbox → Kafka/Publisher → Java Processor �
 - Docker Desktop sempat berhenti berulang; perlu restart manual/otomatis sebelum melanjutkan.
 - Host `localhost:8080` terpakai Burp Suite (PID 16816) selama verifikasi; E2E HTTP memakai docker-network atau proxy CORS sementara.
 - Windows Application Control memblokir Go test binaries/tools di host; workaround: jalankan Go test di container `golang:1.24-alpine`.
+
+---
+
+## Sesi lanjutan 2026-12-03/04 - Testcontainers, fault matrix, DB-down recovery, browser E2E
+
+### Perubahan kode/infrastruktur
+
+| File | Perubahan | Alasan |
+|---|---|---|
+| `analytics/processor/pom.xml` | Pin `<docker.api.version>1.44</docker.api.version>` dan teruskan sebagai system property Surefire | docker-java 3.4.0 memakai API default yang ditolak Docker Engine 29+ dengan HTTP 400; `1.44` diterima engine saat ini |
+| `analytics/processor/src/test/resources/testcontainers.properties` | Dihapus | Workaround lama tidak menyelesaikan masalah dan tidak diperlukan setelah pin API version |
+| `analytics/processor/src/main/java/com/olion/analytics/processor/DomainEventConsumer.java` | Saat `recordLoadFailure` gagal (DB masih down), panggil `ack.nack(Duration.ofSeconds(2))` alih-alih `return` tanpa ack | Tanpa nack, posisi consumer sudah maju; record hanya ter-retry setelah rebalance/restart. Nack membuat retry in-process sampai DB pulih |
+| `analytics/processor/src/test/java/com/olion/analytics/processor/DomainEventConsumerTest.java` | 4 unit test baru (nack saat DB down, ack saat failure tercatat, accepted, rejected/DLQ) | Mengunci perilaku retry/ack di CI tanpa membutuhkan Docker |
+| `services/outbox-publisher/fault_integration_test.go` | Fault matrix: DB unavailable, koneksi diputus lalu pulih, concurrent claims tanpa duplikasi | Menguji jalur outbox kritis dengan PostgreSQL nyata |
+| `tests/analytics-db-down-recovery.ps1` | Skenario DB-down/recovery end-to-end; flag panjang; scan DLQ dibatasi `timeout` | Membuktikan no-loss, retry, exactly-once, dan DLQ setelah DB pulih |
+| `apps/web/playwright.config.js`, `apps/web/e2e/admin-analytics.spec.js` | Browser E2E login -> `/admin/dashboard` -> tab Analytics -> `/api/v1/analytics/overview` + kartu metrik | Menggantikan verifikasi manual dengan suite otomatis |
+| `apps/web/package.json`, `apps/web/package-lock.json` | `@playwright/test@1.65.2` dan script `test:e2e` | Menjalankan E2E lokal/CI |
+| `.github/workflows/ci.yml` | Job `analytics-processor` (unit + Testcontainers + guard), job `web-e2e`, env password analytics pada `config-validation` | Menjalankan bukti yang sama di CI |
+| `tests/ci/assert_testcontainers_ran.py` | Guard: gagal jika 4 test integrasi tidak berjalan atau ada yang skipped | Mencegah build hijau palsu saat Docker tidak tersedia |
+| `.gitignore` | Abaikan `**/test-results/` dan `**/playwright-report/` | Artefak Playwright tidak ikut tracked |
+
+### Hasil verifikasi yang dijalankan
+
+| Pemeriksaan | Status | Bukti |
+|---|---|---|
+| `mvn clean test` di `analytics/processor` (container Maven + Docker socket) | PASS | 16 test, 0 failures, 0 errors, 0 skipped. `AnalyticsPipelineIntegrationTest` 4/4: `validEventIsProcessedAndAggregated`, `invalidEventGoesToPipelineErrorAndDlq`, `duplicateEventIdIsIdempotentNoDoubleCount`, `schemaInvalidEventGoesToDlqAndPipelineError`. Unit: `DomainEventConsumerTest` 4/4, `EventProcessingServiceTest` 4/4, `EventSchemaValidatorTest` 4/4 |
+| Guard Testcontainers | PASS | `integration tests=4 skipped=0 failures=0 errors=0`, exit 0 |
+| Diagnosa API Docker | PASS | `/info` tanpa versi 200, `v1.32` 400, `v1.44` 200; pin `1.44` menyelesaikan `BadRequestException` Testcontainers |
+| Go fault matrix `go test -tags=integration ./services/outbox-publisher` di `golang:1.24-alpine`, network `olion-local_olion` | PASS | 15/15 test PASS (6 integration + 9 unit), run terakhir `ok ... 0.348s`; dua run sebelumnya juga PASS berturut-turut. Termasuk `TestOutboxIntegrationDBUnavailable`, `TestOutboxIntegrationConnectionInterruptedThenRecovered`, `TestOutboxIntegrationConcurrentClaimsNoDuplicateDelivery` |
+| `tests/analytics-db-down-recovery.ps1` | PASS | Baseline `pipeline_errors=30`, lag `0`; DB stop -> lag `2` (pesan tidak di-ack); DB start -> event valid `33d719bb-8176-4bec-896a-edda4f8446e4` diproses tepat sekali, `pipeline_errors=31`, lag `0`, invalid marker `not-a-json-event-2a92d60b-d106-4cc3-80e0-37d8b35c3de5` ada di `pipeline_errors` dan DLQ. Semua assertion `PASS`, exit 0 |
+| Browser E2E lokal (`PLAYWRIGHT_CHANNEL=msedge`, gateway `18080`) | PASS | 1 test PASS (29.5s): login admin, redirect `/admin/dashboard`, tab Analytics, response `/api/v1/analytics/overview` 200, kartu "Pengguna Baru"/"Diskusi Baru" tampil tanpa fallback error |
+| Build Next.js untuk E2E | PASS | `NEXT_PUBLIC_API_URL=http://localhost:18080/api/v1 npm run build`; build sukses setelah `.next` lama dihapus |
+| YAML CI | PASS | `yaml.safe_load`: 5 job (`go-checks`, `analytics-processor`, `integration`, `config-validation`, `web-e2e`) |
+| Compose config | PASS | `docker compose --env-file <temp> config --quiet`, exit 0 |
+| GitHub Actions execution | NOT RUN | Tidak ada push/remote terautentikasi; job CI belum dieksekusi di GitHub |
+| Commit/push/deploy | NOT RUN | Semua perubahan tetap uncommitted/unpushed; tidak ada deployment |
+
+### Fault injection / recovery
+
+| Skenario | Status | Bukti |
+|---|---|---|
+| Outbox publisher: DB unavailable | PASS | `PublishOnce` mengembalikan error; tidak ada baris yang dipublikasikan |
+| Outbox publisher: koneksi DB diputus di tengah transaksi | PASS | Baris tetap `published_at NULL`; setelah backend pulih, retry mempublikasikan tepat sekali (`publish_attempts=0`) |
+| Outbox publisher: 4 worker klaim bersamaan | PASS | Batch kecil + drain loop; setiap event diproduksi tepat sekali dan ditandai published |
+| Analytics: DB down saat event masuk | PASS | Lag naik `0 -> 2`; consumer tidak meng-ack; tidak ada kehilangan pesan |
+| Analytics: DB pulih | PASS | Retry in-process (nack 2 detik) berhasil; event valid tepat sekali; invalid masuk `pipeline_errors` + DLQ; lag kembali `0` |
+| Analytics: perilaku sebelum fix | FAIL (ditemukan) | Run pertama setelah DB pulih tidak memproses event karena posisi consumer sudah maju dan tidak ada rebalance. Diperbaiki dengan `ack.nack`; run berikutnya PASS |
+
+### Batasan sesi ini
+
+- **Docker Desktop tidak stabil.** Daemon berhenti beberapa kali di tengah run (Engine 29.7.2); setiap kali harus direstart dan stack dipastikan healthy sebelum mengulang. Ini penyebab retry, bukan kegagalan kode.
+- **GitHub Actions belum dijalankan.** YAML dan guard diverifikasi lokal; status CI sebenarnya tetap NOT RUN sampai ada push.
+- **Cloud deployment belum dilakukan.** Tidak ada kredensial/target/approval.
+- **OneDrive reparse point.** File E2E sempat tidak ditemukan Playwright karena atribut reparse point; dinormalisasi dengan copy/delete/move. Build Next juga sempat gagal `readlink ... .next/diagnostics/framework.json`; workaround lokal: hapus `.next` lalu build ulang. CI tidak terpengaruh.
+- **Host port 8080.** Burp Suite memakai port tersebut; E2E lokal memakai gateway `18080`. CI memakai `8080`.
+- **Go di host diblokir Windows Application Control.** Semua Go test dijalankan di container.
+
+### Status yang diperbarui (menggantikan klaim sebelumnya)
+
+| Item lama | Status baru |
+|---|---|
+| Testcontainers integration SKIPPED/BLOCKED | PASS (4/4, 0 skipped) setelah pin Docker API 1.44 |
+| Go fault matrix NOT RUN | PASS (15/15, termasuk DB down/interrupted/concurrent) |
+| Browser E2E otomatis PARTIAL | PASS lokal 1/1; job CI `web-e2e` ditambahkan tetapi belum dijalankan di GitHub |
+| DLQ/retry DB-down PARTIAL | PASS setelah perbaikan `nack`; bukti IDs, lag, dan pipeline_errors tercatat di atas |

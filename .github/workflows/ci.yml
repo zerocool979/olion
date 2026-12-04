@@ -54,6 +54,32 @@ jobs:
       - name: go test ./...
         run: go test ./...
 
+  analytics-processor:
+    name: analytics processor (unit + Testcontainers)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+
+      - name: Run unit and Testcontainers integration tests
+        working-directory: analytics/processor
+        run: mvn -B clean test
+
+      - name: Assert Testcontainers integration tests actually ran
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tests/ci/assert_testcontainers_ran.py \
+            analytics/processor/target/surefire-reports/TEST-com.olion.analytics.processor.AnalyticsPipelineIntegrationTest.xml
+
   integration:
     name: integration (-tags=integration)
     runs-on: ubuntu-latest
@@ -175,5 +201,99 @@ jobs:
           DISCUSSION_DB_PASSWORD: ci-placeholder-not-a-secret
           MODERATION_DB_PASSWORD: ci-placeholder-not-a-secret
           OUTBOX_DB_PASSWORD: ci-placeholder-not-a-secret
+          ANALYTICS_POSTGRES_PASSWORD: ci-placeholder-not-a-secret
+          ANALYTICS_WRITER_DB_PASSWORD: ci-placeholder-not-a-secret
+          ANALYTICS_READER_DB_PASSWORD: ci-placeholder-not-a-secret
           INTERNAL_API_KEY: ci-placeholder-internal-key-at-least-32-chars
         run: docker compose -f docker-compose.yml config --quiet
+
+  web-e2e:
+    name: web E2E (login -> admin analytics)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # Ephemeral CI-only credentials, not real secrets.
+      POSTGRES_PASSWORD: ci-e2e-password
+      AUTH_DB_PASSWORD: ci-e2e-password
+      DISCUSSION_DB_PASSWORD: ci-e2e-password
+      MODERATION_DB_PASSWORD: ci-e2e-password
+      OUTBOX_DB_PASSWORD: ci-e2e-password
+      ANALYTICS_POSTGRES_PASSWORD: ci-e2e-password
+      ANALYTICS_WRITER_DB_PASSWORD: ci-e2e-password
+      ANALYTICS_READER_DB_PASSWORD: ci-e2e-password
+      INTERNAL_API_KEY: ci-e2e-internal-key-at-least-32-chars
+      GATEWAY_PORT: "8080"
+      NEXT_PUBLIC_API_URL: http://localhost:8080/api/v1
+      E2E_ADMIN_EMAIL: e2e-admin@example.com
+      E2E_ADMIN_PASSWORD: Password123!
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: Install web dependencies
+        working-directory: apps/web
+        run: npm ci
+
+      - name: Build web app against the gateway
+        working-directory: apps/web
+        run: npm run build
+
+      - name: Start the compose stack
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker compose up -d
+          for attempt in $(seq 1 60); do
+            if curl -fsS http://localhost:8080/readyz >/dev/null; then
+              echo "gateway ready after ${attempt} attempts"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "gateway did not become ready" >&2
+          docker compose ps
+          exit 1
+
+      - name: Create a verified admin account
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsS -X POST http://localhost:8080/api/v1/auth/register \
+            -H 'Content-Type: application/json' \
+            -d "{\"email\":\"$E2E_ADMIN_EMAIL\",\"password\":\"$E2E_ADMIN_PASSWORD\"}"
+          docker compose exec -T postgres psql -U olion_admin -d olion_ops \
+            -v ON_ERROR_STOP=1 \
+            -c "UPDATE auth.users SET role='ADMIN', email_verified_at=now() WHERE email='$E2E_ADMIN_EMAIL';"
+
+      - name: Install Playwright Chromium
+        working-directory: apps/web
+        run: npx playwright install --with-deps chromium
+
+      - name: Run browser E2E
+        working-directory: apps/web
+        run: npm run test:e2e
+
+      - name: Upload Playwright report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: apps/web/playwright-report
+          retention-days: 7
+
+      - name: Dump compose logs on failure
+        if: failure()
+        shell: bash
+        run: docker compose logs --no-color --tail=300
+
+      - name: Stop the compose stack
+        if: always()
+        shell: bash
+        run: docker compose down -v

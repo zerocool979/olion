@@ -16,6 +16,11 @@
   <description>OLION analytics event processor</description>
   <properties>
     <java.version>21</java.version>
+    <!-- docker-java (used by Testcontainers) defaults to a Docker API version
+         that Docker Engine 29+ rejects with HTTP 400. Pin a version that both
+         current CI engines and Docker Desktop support. Override with
+         -Ddocker.api.version=... for older engines. -->
+    <docker.api.version>1.44</docker.api.version>
   </properties>
   <dependencyManagement>
     <dependencies>
@@ -94,6 +99,18 @@
       <plugin>
         <groupId>org.springframework.boot</groupId>
         <artifactId>spring-boot-maven-plugin</artifactId>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-surefire-plugin</artifactId>
+        <configuration>
+          <systemPropertyVariables>
+            <!-- docker-java reads this system property; passing it through
+                 Surefire keeps Testcontainers working with Docker Engine
+                 29+ without requiring an extra Maven flag. -->
+            <api.version>${docker.api.version}</api.version>
+          </systemPropertyVariables>
+        </configuration>
       </plugin>
     </plugins>
   </build>
