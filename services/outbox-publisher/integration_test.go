@@ -160,6 +160,14 @@ type scopedStore struct {
 }
 
 func (s scopedStore) Claim(ctx context.Context, limit int) (Session, error) {
+	if postgres, ok := s.inner.(*pgxStore); ok {
+		ids := make([]string, 0, len(s.allowed))
+		for id := range s.allowed {
+			ids = append(ids, id)
+		}
+		return postgres.claimAllowed(ctx, limit, ids)
+	}
+
 	inner, err := s.inner.Claim(ctx, limit)
 	if err != nil {
 		return nil, err

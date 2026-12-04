@@ -75,6 +75,18 @@ const claimQuery = `SELECT id,
    FOR UPDATE SKIP LOCKED`
 
 func (s *pgxStore) Claim(ctx context.Context, limit int) (Session, error) {
+	return s.claim(ctx, limit, nil)
+}
+
+// claimAllowed is used by integration tests to scope a publisher to rows it
+// inserted. Filtering in SQL is essential: filtering after SELECT ... FOR
+// UPDATE SKIP LOCKED would lock unrelated rows and could make concurrent
+// publishers falsely observe an empty batch.
+func (s *pgxStore) claimAllowed(ctx context.Context, limit int, eventIDs []string) (Session, error) {
+	return s.claim(ctx, limit, eventIDs)
+}
+
+func (s *pgxStore) claim(ctx context.Context, limit int, eventIDs []string) (Session, error) {
 	if s == nil || s.pool == nil {
 		return nil, errors.New("pool outbox kosong")
 	}
@@ -94,7 +106,14 @@ func (s *pgxStore) Claim(ctx context.Context, limit int) (Session, error) {
 			_ = session.Rollback()
 			return nil, err
 		}
-		rows, err := tx.Query(ctx, fmt.Sprintf(claimQuery, table), remaining)
+		query := fmt.Sprintf(claimQuery, table)
+		args := []any{remaining}
+		if eventIDs != nil {
+			query = strings.Replace(query, "WHERE published_at IS NULL",
+				"WHERE published_at IS NULL AND event_id::text = ANY($2::text[])", 1)
+			args = append(args, eventIDs)
+		}
+		rows, err := tx.Query(ctx, query, args...)
 		if err != nil {
 			_ = session.Rollback()
 			return nil, err
