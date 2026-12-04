@@ -1,0 +1,178 @@
+# Phase 0 Kafka topic declaration (PDF section 7).
+# Hanya empat topic yang dibekukan. Person 2 mengimplementasikan konsumer;
+# Person 1 menyediakan publisher event dan producer log.
+version: 1
+status: frozen-phase-0
+conventions:
+  message_format: JSON UTF-8
+  required_headers:
+    content-type: application/json
+    event_type: <aggregate>.<kejadian> (12 nilai pada contracts/events/)
+    schema_version: integer, mulai dari 1
+    trace_id: 32 heksadesimal; kosong bila tidak ada
+    event_id: UUID v7 dari baris outbox, sama pada setiap pengiriman ulang
+  max_event_bytes: 16384
+  schema_files:
+    - contracts/events/envelope.schema.json
+    - contracts/events/domain-events.schema.json
+  schema_registry: none (M1); skema lokal dengan $ref relatif
+  partitioner: murmur2 hash atas message key
+  ordering: dijamin per aggregate, tidak dijamin antar aggregate
+  consumer_delivery: at-least-once + penulisan idempoten (efek setara exactly-once)
+  topic_creation: dideklarasikan di sini dan dibuat skrip; auto-create dimatikan di production
+  security: TLS + SASL/API key penyedia; ACL per principal
+topics:
+  - name: olion.domain.events.v1
+    purpose: Event domain untuk pipeline analitik.
+    partitions: 3
+    replication_factor: 3
+    min_insync_replicas: 2
+    retention: 7d
+    cleanup_policy: delete
+    key: aggregate_id
+    payload_schema: contracts/events/domain-events.schema.json
+    producers:
+      - name: outbox-publisher
+        owner: person-1
+        status: implemented
+        config:
+          acks: all
+          enable_idempotence: true
+          compression: lz4
+          linger_ms: 20
+          delivery_timeout_ms: 120000
+        note: |
+          Satu-satunya producer. Membaca auth/discussion/moderation.outbox_events
+          dalam urutan id; retry backoff 200 ms - 30 s; publish_attempts dan
+          last_error dicatat. Event tetap di outbox bila publish gagal.
+    consumers:
+      - name: analytics-processor
+        group: olion-analytics-events
+        owner: person-2
+        status: pending
+        config:
+          enable_auto_commit: false
+          auto_offset_reset: earliest
+          max_poll_records: 200
+          session_timeout_ms: 45000
+          max_poll_interval_ms: 300000
+        note: Commit manual per batch setelah transaksi DB analytics selesai.
+    acl:
+      write: [outbox-publisher]
+      read: [analytics-processor]
+  - name: olion.system.logs.v1
+    purpose: Centralized logging dari semua deployable.
+    partitions: 3
+    replication_factor: 3
+    min_insync_replicas: 2
+    retention: 3d
+    cleanup_policy: delete
+    key: nama service (field `service` di envelope log)
+    payload_schema: pending - format envelope log PDF bagian 8.3, skema akan disediakan Person 2
+    producers:
+      - name: gateway
+        owner: person-1
+        status: implemented
+      - name: auth-service
+        owner: person-1
+        status: implemented
+      - name: discussion-service
+        owner: person-1
+        status: implemented
+      - name: moderation-service
+        owner: person-1
+        status: implemented
+      - name: outbox-publisher
+        owner: person-1
+        status: implemented
+      - name: analytics-processor
+        owner: person-2
+        status: pending
+      - name: analytics-api
+        owner: person-2
+        status: pending
+    producer_config:
+      acks: 1
+      enable_idempotence: false
+      compression: none (default)
+      linger_ms: 20
+      max_buffered_records: 10000
+      on_full_buffer: drop (tidak pernah memblokir request)
+      stdout_mirror: true
+    consumers:
+      - name: analytics-processor
+        group: olion-analytics-logs
+        owner: person-2
+        status: pending
+        config:
+          enable_auto_commit: false
+          auto_offset_reset: latest
+          max_poll_records: 200
+          session_timeout_ms: 45000
+          max_poll_interval_ms: 300000
+    acl:
+      write: [gateway, auth-service, discussion-service, moderation-service, outbox-publisher, analytics-processor, analytics-api]
+      read: [analytics-processor]
+  - name: olion.domain.events.dlq.v1
+    purpose: Event yang tidak dapat diproses analytics-processor.
+    partitions: 1
+    replication_factor: 3
+    min_insync_replicas: 2
+    retention: 14d
+    cleanup_policy: delete
+    key: key pesan asal (tidak diubah)
+    payload: nilai pesan asal tanpa perubahan + header dlq.*
+    producers:
+      - name: analytics-processor
+        owner: person-2
+        status: pending
+    consumers:
+      - name: manual inspection / replay tool
+        owner: person-2
+        status: pending
+        note: Tidak ada konsumer otomatis.
+    acl:
+      write: [analytics-processor]
+      read: [manual-operator]
+  - name: olion.system.logs.dlq.v1
+    purpose: Log yang tidak dapat diproses analytics-processor.
+    partitions: 1
+    replication_factor: 3
+    min_insync_replicas: 2
+    retention: 14d
+    cleanup_policy: delete
+    key: key pesan asal (tidak diubah)
+    payload: nilai pesan asal + header dlq.*
+    producers:
+      - name: analytics-processor
+        owner: person-2
+        status: pending
+    consumers:
+      - name: manual inspection / replay tool
+        owner: person-2
+        status: pending
+        note: Tidak ada konsumer otomatis.
+    acl:
+      write: [analytics-processor]
+      read: [manual-operator]
+dlq_headers:
+  - dlq.reason
+  - dlq.stage
+  - dlq.error_code
+  - dlq.source_topic
+  - dlq.source_partition
+  - dlq.source_offset
+  - dlq.failed_at
+  - dlq.attempts
+retry_policy:
+  publisher_failure: event tetap di outbox; retry eksponensial 200 ms - 30 s; urutan per aggregate dipertahankan
+  consumer_transient_failure: backoff 1 s, 5 s, 30 s lalu 30 s; offset tidak di-commit; catat pipeline_errors tahap LOAD
+  parse_failure: langsung ke DLQ tanpa retry; catat pipeline_errors tahap PARSE
+  schema_failure: raw_events tetap disimpan bila envelope valid, lalu ke DLQ; catat pipeline_errors tahap VALIDATE
+  transform_failure: 3 percobaan lalu DLQ; catat pipeline_errors tahap TRANSFORM
+  replay: aman karena konsumen idempoten (event_id PRIMARY KEY, ON CONFLICT DO NOTHING)
+notes:
+  - Bila provider membatasi partisi (Aiven free tier: 2), gunakan 2; kontrak tidak berubah.
+  - Bila provider menetapkan replication factor tetap, ikuti provider.
+  - Sumber kebenaran jangka panjang adalah Analytics DB dan database operasional, bukan Kafka.
+  - Schema Registry, Debezium CDC, alat replay, dan alerting adalah rekomendasi pasca-M1.

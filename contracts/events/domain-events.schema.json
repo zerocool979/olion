@@ -1,0 +1,375 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "domain-events.schema.json",
+  "title": "OLION domain event catalog (12 event_type)",
+  "description": "Satu skema konkret per event_type yang benar-benar dipanggil dengan outbox.Build di services/. Field payload diambil dari kode Go yang berjalan dan sesuai katalog 8.2 Phase 0. Envelope harus tervalidasi terhadap envelope.schema.json.",
+  "oneOf": [
+    {
+      "title": "user.registered",
+      "allOf": [
+        { "$ref": "envelope.schema.json#/$defs/envelope" },
+        {
+          "type": "object",
+          "properties": {
+            "event_type": { "const": "user.registered" },
+            "producer": { "const": "auth-service" },
+            "aggregate_type": { "const": "user" },
+            "aggregate_id": { "type": "string", "pattern": "^act_[a-z2-7]{26}$" },
+            "payload": { "$ref": "#/$defs/userRegisteredPayload" }
+          },
+          "required": ["event_type", "producer", "aggregate_type", "aggregate_id", "payload"]
+        }
+      ]
+    },
+    {
+      "title": "user.login_succeeded",
+      "allOf": [
+        { "$ref": "envelope.schema.json#/$defs/envelope" },
+        {
+          "type": "object",
+          "properties": {
+            "event_type": { "const": "user.login_succeeded" },
+            "producer": { "const": "auth-service" },
+            "aggregate_type": { "const": "user" },
+            "aggregate_id": { "type": "string", "pattern": "^act_[a-z2-7]{26}$" },
+            "payload": { "$ref": "#/$defs/userLoginSucceededPayload" }
+          },
+          "required": ["event_type", "producer", "aggregate_type", "aggregate_id", "payload"]
+        }
+      ]
+    },
+    {
+      "title": "pseudonym.changed",
+      "allOf": [
+        { "$ref": "envelope.schema.json#/$defs/envelope" },
+        {
+          "type": "object",
+          "properties": {
+            "event_type": { "const": "pseudonym.changed" },
+            "producer": { "const": "auth-service" },
+            "aggregate_type": { "const": "pseudonym" },
+            "payload": { "$ref": "#/$defs/pseudonymChangedPayload" }
+          },
+          "required": ["event_type", "producer", "aggregate_type", "payload"]
+        }
+      ]
+    },
+    {
+      "title": "discussion.created",
+      "allOf": [
+        { "$ref": "envelope.schema.json#/$defs/envelope" },
+        {
+          "type": "object",
+          "properties": {
+            "event_type": { "const": "discussion.created" },
+            "producer": { "const": "discussion-service" },
+            "aggregate_type": { "const": "discussion" },
+            "payload": { "$ref": "#/$defs/discussionCreatedPayload" }
+          },
+          "required": ["event_type", "producer", "aggregate_type", "payload"]
+        }
+      ]
+    },
+    {
+      "title": "discussion.updated",
+      "allOf": [
+        { "$ref": "envelope.schema.json#/$defs/envelope" },
+        {
+          "type": "object",
+          "properties": {
+            "event_type": { "const": "discussion.updated" },
+            "producer": { "const": "discussion-service" },
+            "aggregate_type": { "const": "discussion" },
+            "payload": { "$ref": "#/$defs/discussionUpdatedPayload" }
+          },
+          "required": ["event_type", "producer", "aggregate_type", "payload"]
+        }
+      ]
+    },
+    {
+      "title": "discussion.deleted",
+      "allOf": [
+        { "$ref": "envelope.schema.json#/$defs/envelope" },
+        {
+          "type": "object",
+          "properties": {
+            "event_type": { "const": "discussion.deleted" },
+            "producer": { "const": "discussion-service" },
+            "aggregate_type": { "const": "discussion" },
+            "payload": { "$ref": "#/$defs/discussionDeletedPayload" }
+          },
+          "required": ["event_type", "producer", "aggregate_type", "payload"]
+        }
+      ]
+    },
+    {
+      "title": "comment.created",
+      "allOf": [
+        { "$ref": "envelope.schema.json#/$defs/envelope" },
+        {
+          "type": "object",
+          "properties": {
+            "event_type": { "const": "comment.created" },
+            "producer": { "const": "discussion-service" },
+            "aggregate_type": { "const": "comment" },
+            "payload": { "$ref": "#/$defs/commentCreatedPayload" }
+          },
+          "required": ["event_type", "producer", "aggregate_type", "payload"]
+        }
+      ]
+    },
+    {
+      "title": "comment.updated",
+      "allOf": [
+        { "$ref": "envelope.schema.json#/$defs/envelope" },
+        {
+          "type": "object",
+          "properties": {
+            "event_type": { "const": "comment.updated" },
+            "producer": { "const": "discussion-service" },
+            "aggregate_type": { "const": "comment" },
+            "payload": { "$ref": "#/$defs/commentUpdatedPayload" }
+          },
+          "required": ["event_type", "producer", "aggregate_type", "payload"]
+        }
+      ]
+    },
+    {
+      "title": "comment.deleted",
+      "allOf": [
+        { "$ref": "envelope.schema.json#/$defs/envelope" },
+        {
+          "type": "object",
+          "properties": {
+            "event_type": { "const": "comment.deleted" },
+            "producer": { "const": "discussion-service" },
+            "aggregate_type": { "const": "comment" },
+            "payload": { "$ref": "#/$defs/commentDeletedPayload" }
+          },
+          "required": ["event_type", "producer", "aggregate_type", "payload"]
+        }
+      ]
+    },
+    {
+      "title": "vote.cast",
+      "allOf": [
+        { "$ref": "envelope.schema.json#/$defs/envelope" },
+        {
+          "type": "object",
+          "properties": {
+            "event_type": { "const": "vote.cast" },
+            "producer": { "const": "discussion-service" },
+            "aggregate_type": { "const": "vote" },
+            "aggregate_id": { "type": "string", "format": "uuid", "description": "UUID v5 deterministik dari (user_id, target_type, target_id)." },
+            "payload": { "$ref": "#/$defs/voteCastPayload" }
+          },
+          "required": ["event_type", "producer", "aggregate_type", "payload"]
+        }
+      ]
+    },
+    {
+      "title": "report.submitted",
+      "allOf": [
+        { "$ref": "envelope.schema.json#/$defs/envelope" },
+        {
+          "type": "object",
+          "properties": {
+            "event_type": { "const": "report.submitted" },
+            "producer": { "const": "moderation-service" },
+            "aggregate_type": { "const": "report" },
+            "payload": { "$ref": "#/$defs/reportSubmittedPayload" }
+          },
+          "required": ["event_type", "producer", "aggregate_type", "payload"]
+        }
+      ]
+    },
+    {
+      "title": "moderation.action_recorded",
+      "allOf": [
+        { "$ref": "envelope.schema.json#/$defs/envelope" },
+        {
+          "type": "object",
+          "properties": {
+            "event_type": { "const": "moderation.action_recorded" },
+            "producer": { "const": "moderation-service" },
+            "aggregate_type": { "const": "moderation_action" },
+            "payload": { "$ref": "#/$defs/moderationActionRecordedPayload" }
+          },
+          "required": ["event_type", "producer", "aggregate_type", "payload"]
+        }
+      ]
+    }
+  ],
+  "$defs": {
+    "uuid": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
+    },
+    "nullableUuid": {
+      "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/uuid" }]
+    },
+    "targetType": { "type": "string", "enum": ["DISCUSSION", "COMMENT"] },
+    "reasonCode": { "type": "string", "enum": ["SPAM", "HARASSMENT", "HATE", "MISINFORMATION", "ADULT", "OTHER"] },
+    "voteValue": { "type": "integer", "enum": [-1, 0, 1] },
+    "userRegisteredPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["registration_method", "role", "pseudonym_id"],
+      "properties": {
+        "registration_method": { "type": "string", "const": "PASSWORD" },
+        "role": { "type": "string", "const": "USER" },
+        "pseudonym_id": { "$ref": "#/$defs/uuid" }
+      }
+    },
+    "userLoginSucceededPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["auth_method"],
+      "properties": {
+        "auth_method": { "type": "string", "const": "PASSWORD" }
+      }
+    },
+    "pseudonymChangedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pseudonym_id", "previous_pseudonym_id", "reason"],
+      "properties": {
+        "pseudonym_id": { "$ref": "#/$defs/uuid" },
+        "previous_pseudonym_id": { "$ref": "#/$defs/uuid" },
+        "reason": { "type": "string", "const": "USER_REQUEST" }
+      }
+    },
+    "discussionCreatedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "discussion_id", "pseudonym_id", "category_id", "category_slug",
+        "mode", "discipline", "title_length", "content_length"
+      ],
+      "properties": {
+        "discussion_id": { "$ref": "#/$defs/uuid" },
+        "pseudonym_id": { "$ref": "#/$defs/uuid" },
+        "category_id": { "$ref": "#/$defs/uuid" },
+        "category_slug": { "type": "string", "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$" },
+        "mode": { "type": "string", "enum": ["INFORMATIF", "KLARIFIKATIF", "EKSPLORATIF", "EVALUATIF", "ARGUMENTATIF", "PRAKTIS"] },
+        "discipline": { "type": "string", "enum": ["BEBAS", "RASIONAL", "AKADEMIK", "PROFESIONAL"] },
+        "title_length": { "type": "integer", "minimum": 5, "maximum": 200 },
+        "content_length": { "type": "integer", "minimum": 10, "maximum": 20000 }
+      }
+    },
+    "discussionUpdatedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["discussion_id", "changed_fields"],
+      "properties": {
+        "discussion_id": { "$ref": "#/$defs/uuid" },
+        "changed_fields": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "string", "enum": ["title", "content", "category_id", "mode", "discipline"] },
+          "description": "Hanya nama field yang berubah, tanpa nilai."
+        }
+      }
+    },
+    "discussionDeletedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["discussion_id", "deleted_by"],
+      "properties": {
+        "discussion_id": { "$ref": "#/$defs/uuid" },
+        "deleted_by": { "type": "string", "enum": ["OWNER", "ADMIN"] }
+      }
+    },
+    "commentCreatedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["comment_id", "discussion_id", "parent_comment_id", "depth", "content_length", "pseudonym_id"],
+      "properties": {
+        "comment_id": { "$ref": "#/$defs/uuid" },
+        "discussion_id": { "$ref": "#/$defs/uuid" },
+        "parent_comment_id": { "$ref": "#/$defs/nullableUuid" },
+        "depth": { "type": "integer", "enum": [1, 2] },
+        "content_length": { "type": "integer", "minimum": 1, "maximum": 5000 },
+        "pseudonym_id": { "$ref": "#/$defs/uuid" }
+      }
+    },
+    "commentUpdatedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["comment_id", "discussion_id", "content_length"],
+      "properties": {
+        "comment_id": { "$ref": "#/$defs/uuid" },
+        "discussion_id": { "$ref": "#/$defs/uuid" },
+        "content_length": { "type": "integer", "minimum": 1, "maximum": 5000 }
+      }
+    },
+    "commentDeletedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["comment_id", "discussion_id", "deleted_by"],
+      "properties": {
+        "comment_id": { "$ref": "#/$defs/uuid" },
+        "discussion_id": { "$ref": "#/$defs/uuid" },
+        "deleted_by": { "type": "string", "enum": ["OWNER", "ADMIN"] }
+      }
+    },
+    "voteCastPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["vote_id", "target_type", "target_id", "value", "previous_value"],
+      "properties": {
+        "vote_id": { "$ref": "#/$defs/uuid" },
+        "target_type": { "$ref": "#/$defs/targetType" },
+        "target_id": { "$ref": "#/$defs/uuid" },
+        "value": { "$ref": "#/$defs/voteValue" },
+        "previous_value": { "$ref": "#/$defs/voteValue" }
+      }
+    },
+    "reportSubmittedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["report_id", "target_type", "target_id", "reason_code", "has_detail"],
+      "properties": {
+        "report_id": { "$ref": "#/$defs/uuid" },
+        "target_type": { "$ref": "#/$defs/targetType" },
+        "target_id": { "$ref": "#/$defs/uuid" },
+        "reason_code": { "$ref": "#/$defs/reasonCode" },
+        "has_detail": { "type": "boolean" }
+      }
+    },
+    "moderationActionRecordedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["action_id", "action_type", "target_type", "target_id", "report_id", "reason_code"],
+      "properties": {
+        "action_id": { "$ref": "#/$defs/uuid" },
+        "action_type": { "type": "string", "enum": ["HIDE", "UNHIDE", "RESOLVE_REPORT", "DISMISS_REPORT"] },
+        "target_type": { "$ref": "#/$defs/targetType" },
+        "target_id": { "$ref": "#/$defs/uuid" },
+        "report_id": { "$ref": "#/$defs/nullableUuid" },
+        "reason_code": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/reasonCode" }] }
+      }
+    }
+  },
+  "x-contract-notes": {
+    "event_types_from_code": [
+      "user.registered",
+      "user.login_succeeded",
+      "pseudonym.changed",
+      "discussion.created",
+      "discussion.updated",
+      "discussion.deleted",
+      "comment.created",
+      "comment.updated",
+      "comment.deleted",
+      "vote.cast",
+      "report.submitted",
+      "moderation.action_recorded"
+    ],
+    "person2_pending": "Pemetaan payload ke tabel analytics (raw_events, processed_events, faktur/agregat), validasi runtime konsumen, dan konfigurasi JSON Schema Registry adalah milik Person 2 dan belum disetujui. Skema payload di atas hanya merekam apa yang dipancarkan service Go; perubahan hilir memerlukan contract-owner approval Person 2.",
+    "not_emitted": "refresh, logout, verifikasi email, reset/ganti password dan ubah profil tidak menghasilkan event domain; jejaknya hanya log (8.2 Phase 0).",
+    "delivery": "At-least-once; konsumen wajib idempoten per event_id. Key Kafka = aggregate_id."
+  }
+}

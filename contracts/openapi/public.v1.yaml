@@ -1,0 +1,2553 @@
+openapi: 3.1.0
+info:
+  title: OLION Public API v1
+  version: 1.0.0
+  summary: API publik yang benar-benar terdaftar di API Gateway.
+  description: |
+    Kontrak ini hanya memuat rute yang benar-benar didaftarkan di
+    `services/gateway/gateway.go` (dan diteruskan ke Auth, Discussion, atau
+    Moderation Service), ditambah `/healthz`, `/readyz`, serta JWKS. Rute
+    `/internal/*` **tidak** termasuk: gateway menolaknya sebelum CORS/proxy.
+    Spesifikasi internal berada di `contracts/openapi/internal.v1.yaml`.
+
+    ## Envelope dan korelasi
+    Semua respons sukses (kecuali health, readiness, dan JWKS) memakai
+    `{ "data": ..., "meta": { "request_id": ... } }`. `meta.page` ada hanya
+    pada endpoint berhalaman, `meta.refresh_required` hanya pada endpoint ganti
+    pseudonym. Semua kegagalan memakai
+    `{ "error": { code, message, details?, request_id, trace_id } }`; pesan
+    berbahasa Indonesia dan tidak pernah memuat stack trace atau pesan DB.
+    Header `X-Request-Id`, `X-Trace-Id`, dan `Traceparent` diterima bila ada,
+    dibuat bila tidak ada, lalu diteruskan ke upstream dan dikembalikan ke
+    klien. Kode error dibekukan di `pkg/httpx/envelope.go`.
+
+    ## Autentikasi
+    Bearer JWT RS256, divalidasi terhadap JWKS Auth Service. Klaim: `role`,
+    `pid`, `pn`, `aref`, `sub`, `exp`, `iat`, `jti`. Peran: USER, EXPERT,
+    MODERATOR, ADMIN dengan hierarki ADMIN > MODERATOR > EXPERT > USER.
+    EXPERT tidak memberi kapabilitas Core tambahan. Gateway memeriksa lebih
+    dulu, service memverifikasi ulang (D-05). Refresh memakai cookie HttpOnly
+    `olion_rt` (dapat diubah lewat `REFRESH_COOKIE_NAME`).
+
+    ## Pembatasan
+    Badan JSON maksimal 64 KB. Kursor `limit` bawaan 20, maksimal 50, dan
+    opak (base64url). Rate limit gateway: auth 10/15 mnt, email 5/15 mnt,
+    write 30/mnt per user, search 30/mnt per IP, read 120/mnt per IP
+    (dapat diubah lewat `RATE_*`). CORS dan header keamanan menjadi milik
+    gateway; origin luar `CORS_ALLOWED_ORIGINS` ditolak.
+
+    ## Status kontrak
+    Enam rute Analytics terdaftar di gateway tetapi service Person 2 belum
+    diimplementasikan. Rute tersebut ditandai `x-contract-owner: person-2` dan
+    `x-status: pending`; skema sukses sengaja tidak dibuat-buat. Jika
+    `ANALYTICS_URL` kosong, gateway menjawab 503 `UPSTREAM_UNAVAILABLE`.
+  contact:
+    name: Person 1 - Go backend
+  license:
+    name: internal
+servers:
+  - url: http://localhost:8080
+    description: API Gateway (GATEWAY_HTTP_ADDR, bawaan :8080).
+tags:
+  - name: Operations
+    description: Liveness/readiness mentah, bukan envelope API.
+  - name: Auth
+    description: Registrasi, login, refresh, logout, verifikasi email, password.
+  - name: Users & Pseudonyms
+    description: Profil akun dan pseudonym publik.
+  - name: Discussion
+    description: Kategori, diskusi, komentar, dan vote.
+  - name: Moderation
+    description: Laporan dan aksi moderasi.
+  - name: Analytics (Person 2 - pending)
+    description: Terdaftar di gateway, belum diimplementasikan Person 2.
+paths:
+  /healthz:
+    get:
+      operationId: liveness
+      tags: [Operations]
+      summary: Liveness probe.
+      description: Dijawab langsung oleh gateway, tidak memakai envelope API.
+      security: []
+      responses:
+        '200':
+          description: Proses hidup.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+              example:
+                status: ok
+  /readyz:
+    get:
+      operationId: readiness
+      tags: [Operations]
+      summary: Readiness probe gateway.
+      description: |
+        Gateway memeriksa JWKS Auth Service (AUTH_JWKS_URL) dengan batas 3
+        detik. Tiap service lain punya /readyz sendiri dengan pemeriksaan DB.
+      security: []
+      responses:
+        '200':
+          description: Dependensi siap.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+              example:
+                status: ready
+        '503':
+          description: Dependensi belum siap.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+              example:
+                status: unavailable
+  /.well-known/jwks.json:
+    get:
+      operationId: jwks
+      tags: [Auth]
+      summary: Public RSA key untuk verifikasi access token.
+      description: |
+        Dokumen JWKS mentah (bukan envelope), `Cache-Control: public,
+        max-age=300`. Berisi satu kunci RSA `RS256` bila kunci privat tersedia.
+      security: []
+      responses:
+        '200':
+          description: JWKS.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: 'public, max-age=300'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JWKSet'
+              example:
+                keys:
+                  - kty: RSA
+                    use: sig
+                    alg: RS256
+                    kid: olion-2026-11
+                    n: pjP8...
+                    e: AQAB
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /api/v1/auth/register:
+    post:
+      operationId: register
+      tags: [Auth]
+      summary: Daftar akun baru beserta pseudonym aktif pertama.
+      x-rate-limit: auth
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/RequestIdHeader'
+        - $ref: '#/components/parameters/TraceParentHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CredentialsRequest'
+      responses:
+        '201':
+          description: Akun dibuat.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+            X-Trace-Id:
+              $ref: '#/components/headers/X-Trace-Id'
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/UserPseudonymData'
+                    required: [data]
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/auth/login:
+    post:
+      operationId: login
+      tags: [Auth]
+      summary: Masuk dengan email dan password.
+      description: |
+        Mengembalikan access token di `data.access_token` serta cookie refresh
+        HttpOnly. `data.expires_in` dalam detik. Pesan kegagalan sengaja
+        seragam untuk email/password salah (anti-enumerasi).
+      x-rate-limit: auth
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/RequestIdHeader'
+        - $ref: '#/components/parameters/TraceParentHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CredentialsRequest'
+      responses:
+        '200':
+          description: Berhasil masuk; cookie refresh diset.
+          headers:
+            Set-Cookie:
+              description: Cookie refresh HttpOnly SameSite=Lax, Secure di production.
+              schema:
+                type: string
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+            X-Trace-Id:
+              $ref: '#/components/headers/X-Trace-Id'
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/LoginData'
+                    required: [data]
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/InvalidCredentials'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/auth/refresh:
+    post:
+      operationId: refresh
+      tags: [Auth]
+      summary: Perpanjang sesi dari cookie refresh.
+      description: Rotasi token; cookie lama dicabut dan cookie baru dikirim.
+      x-rate-limit: auth
+      security:
+        - refreshCookie: []
+      parameters:
+        - $ref: '#/components/parameters/RequestIdHeader'
+        - $ref: '#/components/parameters/TraceParentHeader'
+      responses:
+        '200':
+          description: Access token baru dan cookie refresh baru.
+          headers:
+            Set-Cookie:
+              description: Cookie refresh baru.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/LoginData'
+                    required: [data]
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/auth/logout:
+    post:
+      operationId: logout
+      tags: [Auth]
+      summary: Cabut refresh token dan hapus cookie.
+      x-rate-limit: write
+      security:
+        - bearerAuth: []
+      responses:
+        '204':
+          description: Logout berhasil; tanpa body.
+          headers:
+            Set-Cookie:
+              description: Cookie refresh dihapus (Max-Age=-1).
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /api/v1/auth/verify-email/request:
+    post:
+      operationId: requestEmailVerification
+      tags: [Auth]
+      summary: Kirim ulang tautan verifikasi email.
+      description: |
+        Selalu 202 `{"accepted":true}` baik akun ada maupun sudah terverifikasi
+        (anti-enumerasi). Pengiriman aktual memakai transport `file` atau SMTP.
+      x-rate-limit: email
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EmailRequest'
+      responses:
+        '202':
+          $ref: '#/components/responses/Accepted'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/auth/verify-email/confirm:
+    post:
+      operationId: confirmEmail
+      tags: [Auth]
+      summary: Konfirmasi token verifikasi email sekali pakai.
+      x-rate-limit: auth
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TokenRequest'
+      responses:
+        '200':
+          description: Email terverifikasi.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        additionalProperties: false
+                        required: [email_verified]
+                        properties:
+                          email_verified:
+                            type: boolean
+                            const: true
+                    required: [data]
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/auth/password/forgot:
+    post:
+      operationId: forgotPassword
+      tags: [Auth]
+      summary: Kirim tautan reset password.
+      description: Selalu 202 `{"accepted":true}` (anti-enumerasi).
+      x-rate-limit: email
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EmailRequest'
+      responses:
+        '202':
+          $ref: '#/components/responses/Accepted'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/auth/password/reset:
+    post:
+      operationId: resetPassword
+      tags: [Auth]
+      summary: Reset password dengan token sekali pakai.
+      description: Mencabut seluruh refresh token milik pengguna setelah sukses.
+      x-rate-limit: auth
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResetRequest'
+      responses:
+        '204':
+          description: Password berhasil diubah; tanpa body.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/auth/password:
+    patch:
+      operationId: changePassword
+      tags: [Auth]
+      summary: Ubah password dengan password saat ini.
+      description: Cookie refresh dihapus setelah perubahan.
+      x-rate-limit: write
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChangePasswordRequest'
+      responses:
+        '204':
+          description: Password berhasil diubah; tanpa body.
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/users/me:
+    get:
+      operationId: getCurrentUser
+      tags: [Users & Pseudonyms]
+      summary: Akun dan pseudonym aktif milik caller.
+      x-rate-limit: read
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Profil akun.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/UserPseudonymData'
+                    required: [data]
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/users/me/profile:
+    patch:
+      operationId: updateMyProfile
+      tags: [Users & Pseudonyms]
+      summary: Ubah bio dan/atau URL avatar pseudonym aktif.
+      description: |
+        Field yang tidak dikirim tidak diubah; `null` menghapus nilai.
+        Payload tanpa perubahan menghasilkan 422 `NO_CHANGES`.
+      x-rate-limit: write
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProfileRequest'
+      responses:
+        '200':
+          description: Pseudonym setelah diperbarui.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/Pseudonym'
+                    required: [data]
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/users/me/pseudonyms:
+    get:
+      operationId: listMyPseudonyms
+      tags: [Users & Pseudonyms]
+      summary: Riwayat pseudonym milik caller.
+      x-rate-limit: read
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Daftar pseudonym (array, tanpa halaman).
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/PseudonymList'
+                    required: [data]
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    post:
+      operationId: changeMyPseudonym
+      tags: [Users & Pseudonyms]
+      summary: Ganti handle pseudonym aktif (masa cooldown 30 hari).
+      description: |
+        `meta.refresh_required: true` menandakan access token harus diambil
+        ulang agar klaim `pid`/`pn` sesuai. Pelanggaran cooldown menghasilkan
+        `PSEUDONYM_COOLDOWN` dengan `details[].available_at`.
+      x-rate-limit: write
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HandleRequest'
+      responses:
+        '201':
+          description: Pseudonym baru; token perlu disegarkan.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/Pseudonym'
+                      meta:
+                        type: object
+                        required: [request_id, refresh_required]
+                        properties:
+                          request_id:
+                            type: string
+                            format: uuid
+                          refresh_required:
+                            type: boolean
+                            const: true
+                    required: [data, meta]
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '409':
+          $ref: '#/components/responses/PseudonymConflict'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/pseudonyms/availability:
+    get:
+      operationId: checkPseudonymAvailability
+      tags: [Users & Pseudonyms]
+      summary: Cek ketersediaan handle (publik).
+      x-rate-limit: read
+      security: []
+      parameters:
+        - name: handle
+          in: query
+          required: true
+          description: Handle yang akan dicek, 3-30 karakter `[A-Za-z0-9_]`.
+          schema:
+            $ref: '#/components/schemas/Handle'
+      responses:
+        '200':
+          description: Hasil pengecekan.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        additionalProperties: false
+                        required: [handle, available]
+                        properties:
+                          handle:
+                            $ref: '#/components/schemas/Handle'
+                          available:
+                            type: boolean
+                    required: [data]
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/pseudonyms/{handle}:
+    get:
+      operationId: getPublicPseudonym
+      tags: [Users & Pseudonyms]
+      summary: Profil pseudonym publik.
+      x-rate-limit: read
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/HandlePath'
+      responses:
+        '200':
+          description: Profil publik pseudonym aktif.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/PseudonymProfile'
+                    required: [data]
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/categories:
+    get:
+      operationId: listCategories
+      tags: [Discussion]
+      summary: Pohon kategori diskusi (publik).
+      x-rate-limit: read
+      security: []
+      responses:
+        '200':
+          description: Kategori akar beserta `children` rekursif.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/Category'
+                    required: [data]
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/discussions:
+    get:
+      operationId: listDiscussions
+      tags: [Discussion]
+      summary: Daftar diskusi dengan cursor pagination.
+      description: |
+        `visibility=hidden` hanya tersedia untuk moderator (atau pemilik
+        konten), `sort` hanya `recent` atau `top`, dan `q` maksimal 200 karakter.
+        Token opsional: bila ada tetapi tidak valid, tetap ditolak 401.
+      x-rate-limit: search
+      security:
+        - bearerAuth: []
+        - {}
+      parameters:
+        - $ref: '#/components/parameters/LimitQuery'
+        - $ref: '#/components/parameters/CursorQuery'
+        - name: category
+          in: query
+          schema:
+            type: string
+          description: Slug kategori.
+        - name: q
+          in: query
+          schema:
+            type: string
+            maxLength: 200
+          description: Pencarian teks.
+        - name: sort
+          in: query
+          schema:
+            type: string
+            enum: [recent, top]
+          description: Bawaan `recent`.
+        - name: pseudonym_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: visibility
+          in: query
+          schema:
+            type: string
+            enum: [visible, hidden]
+      responses:
+        '200':
+          description: Halaman diskusi beserta `meta.page`.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/Discussion'
+                    required: [data]
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    post:
+      operationId: createDiscussion
+      tags: [Discussion]
+      summary: Buat diskusi baru.
+      x-rate-limit: write
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateDiscussionRequest'
+      responses:
+        '201':
+          description: Diskusi dibuat.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/Discussion'
+                    required: [data]
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/discussions/{id}:
+    get:
+      operationId: getDiscussion
+      tags: [Discussion]
+      summary: Detail diskusi (token opsional).
+      x-rate-limit: read
+      security:
+        - bearerAuth: []
+        - {}
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      responses:
+        '200':
+          description: Detail diskusi.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/Discussion'
+                    required: [data]
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    patch:
+      operationId: updateDiscussion
+      tags: [Discussion]
+      summary: Ubah diskusi milik sendiri.
+      description: Field yang tidak dikirim tidak diubah; payload kosong 422.
+      x-rate-limit: write
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateDiscussionRequest'
+      responses:
+        '200':
+          description: Diskusi setelah diperbarui.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/Discussion'
+                    required: [data]
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    delete:
+      operationId: deleteDiscussion
+      tags: [Discussion]
+      summary: Hapus diskusi milik sendiri (soft delete).
+      x-rate-limit: write
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      responses:
+        '204':
+          description: Diskusi dihapus; tanpa body.
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/discussions/{id}/comments:
+    get:
+      operationId: listDiscussionComments
+      tags: [Discussion]
+      summary: Komentar pada satu diskusi (token opsional).
+      x-rate-limit: read
+      security:
+        - bearerAuth: []
+        - {}
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+        - $ref: '#/components/parameters/LimitQuery'
+        - $ref: '#/components/parameters/CursorQuery'
+        - name: parent_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+          description: Filter children dari komentar induk.
+        - name: visibility
+          in: query
+          schema:
+            type: string
+            enum: [visible, hidden]
+      responses:
+        '200':
+          description: Halaman komentar beserta `meta.page`.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/Comment'
+                    required: [data]
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    post:
+      operationId: createComment
+      tags: [Discussion]
+      summary: Balas diskusi atau komentar.
+      x-rate-limit: write
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateCommentRequest'
+      responses:
+        '201':
+          description: Komentar dibuat.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/Comment'
+                    required: [data]
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/comments:
+    get:
+      operationId: listComments
+      tags: [Discussion]
+      summary: Daftar komentar lintas diskusi (token opsional).
+      x-rate-limit: read
+      security:
+        - bearerAuth: []
+        - {}
+      parameters:
+        - $ref: '#/components/parameters/LimitQuery'
+        - $ref: '#/components/parameters/CursorQuery'
+        - name: pseudonym_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: visibility
+          in: query
+          schema:
+            type: string
+            enum: [visible, hidden]
+      responses:
+        '200':
+          description: Halaman komentar beserta `meta.page`.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/Comment'
+                    required: [data]
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/comments/{id}:
+    patch:
+      operationId: updateComment
+      tags: [Discussion]
+      summary: Ubah komentar milik sendiri.
+      x-rate-limit: write
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateCommentRequest'
+      responses:
+        '200':
+          description: Komentar setelah diperbarui.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/Comment'
+                    required: [data]
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    delete:
+      operationId: deleteComment
+      tags: [Discussion]
+      summary: Hapus komentar milik sendiri (soft delete).
+      x-rate-limit: write
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      responses:
+        '204':
+          description: Komentar dihapus; tanpa body.
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/discussions/{id}/vote:
+    put:
+      operationId: voteDiscussion
+      tags: [Discussion]
+      summary: Beri vote pada diskusi (-1, 0, atau 1).
+      x-rate-limit: write
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VoteRequest'
+      responses:
+        '200':
+          description: Hasil vote.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/VoteResult'
+                    required: [data]
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/comments/{id}/vote:
+    put:
+      operationId: voteComment
+      tags: [Discussion]
+      summary: Beri vote pada komentar (-1, 0, atau 1).
+      x-rate-limit: write
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VoteRequest'
+      responses:
+        '200':
+          description: Hasil vote.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/VoteResult'
+                    required: [data]
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/reports:
+    post:
+      operationId: createReport
+      tags: [Moderation]
+      summary: Laporkan diskusi atau komentar.
+      description: |
+        `reason_code`: SPAM, HARASSMENT, HATE, MISINFORMATION, ADULT, OTHER.
+        Laporan ganda untuk target+pelapor yang sama menghasilkan
+        `DUPLICATE_REPORT`.
+      x-rate-limit: write
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateReportRequest'
+      responses:
+        '201':
+          description: Laporan dibuat dengan status `PENDING`.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/Report'
+                    required: [data]
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/moderation/reports:
+    get:
+      operationId: listReports
+      tags: [Moderation]
+      summary: Daftar laporan (moderator+).
+      x-rate-limit: read
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/LimitQuery'
+        - $ref: '#/components/parameters/CursorQuery'
+        - name: status
+          in: query
+          schema:
+            $ref: '#/components/schemas/ReportStatus'
+        - name: target_type
+          in: query
+          schema:
+            $ref: '#/components/schemas/TargetType'
+      responses:
+        '200':
+          description: Halaman laporan beserta `meta.page`.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/Report'
+                    required: [data]
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/moderation/reports/{id}:
+    get:
+      operationId: getReport
+      tags: [Moderation]
+      summary: Detail laporan (moderator+).
+      x-rate-limit: read
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      responses:
+        '200':
+          description: Detail laporan.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/Report'
+                    required: [data]
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/moderation/reports/{id}/resolve:
+    post:
+      operationId: resolveReport
+      tags: [Moderation]
+      summary: Selesaikan laporan (ACTION_TAKEN atau DISMISSED).
+      description: |
+        Untuk `ACTION_TAKEN`, visibilitas konten sudah diterapkan lebih dulu
+        lewat API internal Discussion sebelum aksi/event dicatat (D-09).
+        Laporan yang bukan `PENDING` menghasilkan `ALREADY_RESOLVED`.
+      x-rate-limit: write
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResolveReportRequest'
+      responses:
+        '200':
+          description: Laporan dan aksi hasil resolusi.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/ResolveReportData'
+                    required: [data]
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/moderation/actions:
+    get:
+      operationId: listModerationActions
+      tags: [Moderation]
+      summary: Daftar aksi moderasi (moderator+).
+      x-rate-limit: read
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/LimitQuery'
+        - $ref: '#/components/parameters/CursorQuery'
+        - name: target_type
+          in: query
+          schema:
+            $ref: '#/components/schemas/TargetType'
+        - name: target_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: action_type
+          in: query
+          schema:
+            $ref: '#/components/schemas/ActionType'
+      responses:
+        '200':
+          description: Halaman aksi beserta `meta.page`.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/Action'
+                    required: [data]
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    post:
+      operationId: createModerationAction
+      tags: [Moderation]
+      summary: Catat aksi HIDE/UNHIDE (moderator+).
+      description: |
+        Service menerapkan visibilitas ke Discussion terlebih dahulu; bila
+        gagal, aksi dan event tidak ditulis. `report_id`, bila ada, harus
+        merujuk ke target yang sama (`MISMATCH`).
+
+        Kunci idempotensi opsional: field body `action_id` (UUID) atau header
+        `Idempotency-Key` (dipakai bila `action_id` kosong). Field body lebih
+        diutamakan. Replay kunci yang sama dengan `action_type`, `target_type`,
+        dan `target_id` identik mengembalikan 201 dengan representasi aksi yang
+        sudah ada, tanpa baris audit atau event outbox baru. Kunci sama dengan
+        salah satu nilai itu berbeda menghasilkan 409 `CONFLICT`. Tanpa kunci,
+        layanan membuat UUID.
+      x-rate-limit: write
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateActionRequest'
+      responses:
+        '201':
+          description: |
+            Aksi tercatat. Replay dengan kunci idempotensi yang sama
+            mengembalikan aksi yang sudah ada dengan representasi identik;
+            tidak ada baris audit atau event outbox baru.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/Action'
+                    required: [data]
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/ActionIdempotencyConflict'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/analytics/overview:
+    get:
+      operationId: analyticsOverview
+      tags: [Analytics (Person 2 - pending)]
+      summary: '[PENDING Person 2] Ringkasan analitik.'
+      description: |
+        Rute terdaftar di gateway dengan role MODERATOR+, tetapi service
+        Analytics belum diimplementasikan. Kontrak sukses akan ditentukan
+        Person 2; tidak ada skema sukses yang dibuat-buat di sini.
+      x-contract-owner: person-2
+      x-status: pending
+      x-rate-limit: read
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Akan didefinisikan Person 2.
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/UpstreamUnavailable'
+  /api/v1/analytics/activity/daily:
+    get:
+      operationId: analyticsActivityDaily
+      tags: [Analytics (Person 2 - pending)]
+      summary: '[PENDING Person 2] Aktivitas harian.'
+      description: Rute terdaftar di gateway; kontrak sukses ditentukan Person 2.
+      x-contract-owner: person-2
+      x-status: pending
+      x-rate-limit: read
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Akan didefinisikan Person 2.
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/UpstreamUnavailable'
+  /api/v1/analytics/moderation/daily:
+    get:
+      operationId: analyticsModerationDaily
+      tags: [Analytics (Person 2 - pending)]
+      summary: '[PENDING Person 2] Statistik moderasi harian.'
+      description: Rute terdaftar di gateway; kontrak sukses ditentukan Person 2.
+      x-contract-owner: person-2
+      x-status: pending
+      x-rate-limit: read
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Akan didefinisikan Person 2.
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/UpstreamUnavailable'
+  /api/v1/analytics/pipeline/errors:
+    get:
+      operationId: analyticsPipelineErrors
+      tags: [Analytics (Person 2 - pending)]
+      summary: '[PENDING Person 2] Error pipeline (admin+).'
+      description: Rute terdaftar di gateway; kontrak sukses ditentukan Person 2.
+      x-contract-owner: person-2
+      x-status: pending
+      x-rate-limit: read
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Akan didefinisikan Person 2.
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/UpstreamUnavailable'
+  /api/v1/analytics/logs:
+    get:
+      operationId: analyticsLogs
+      tags: [Analytics (Person 2 - pending)]
+      summary: '[PENDING Person 2] Log sistem (admin+).'
+      description: Rute terdaftar di gateway; kontrak sukses ditentukan Person 2.
+      x-contract-owner: person-2
+      x-status: pending
+      x-rate-limit: read
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Akan didefinisikan Person 2.
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/UpstreamUnavailable'
+  /api/v1/analytics/:
+    get:
+      operationId: analyticsFallback
+      tags: [Analytics (Person 2 - pending)]
+      summary: '[PENDING Person 2] Fallback rute Analytics.'
+      description: |
+        Gateway mendaftarkan prefiks `/api/v1/analytics/` untuk MODERATOR+.
+        Ini bukan kontrak endpoint final; hanya penanda agar klien tidak
+        mengira jalur tersebut tidak ada.
+      x-contract-owner: person-2
+      x-status: pending
+      x-rate-limit: read
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Akan didefinisikan Person 2.
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/UpstreamUnavailable'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        Access token RS256 dari `/api/v1/auth/login` atau `/refresh`.
+        Diverifikasi terhadap JWKS. Expired -> `TOKEN_EXPIRED`.
+    refreshCookie:
+      type: apiKey
+      in: cookie
+      name: olion_rt
+      description: |
+        Cookie refresh HttpOnly SameSite=Lax; nama dapat diubah lewat
+        REFRESH_COOKIE_NAME. Hanya dipakai endpoint `/auth/refresh`.
+  parameters:
+    IdempotencyKeyHeader:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: |
+        Kunci idempotensi opsional (UUID) untuk `POST /api/v1/moderation/actions`.
+        Dipakai bila `action_id` tidak ada atau kosong di body; field body lebih
+        diutamakan.
+      schema:
+        type: string
+        format: uuid
+    RequestIdHeader:
+      name: X-Request-Id
+      in: header
+      required: false
+      description: UUID korelasi; dibuat bila tidak ada atau tidak valid.
+      schema:
+        type: string
+        format: uuid
+    TraceParentHeader:
+      name: Traceparent
+      in: header
+      required: false
+      description: W3C traceparent `00-<32 hex>-<16 hex>-<2 hex>`.
+      schema:
+        type: string
+        pattern: '^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$'
+    LimitQuery:
+      name: limit
+      in: query
+      required: false
+      description: Jumlah baris (1-50, bawaan 20).
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 50
+        default: 20
+    CursorQuery:
+      name: cursor
+      in: query
+      required: false
+      description: Kursor opak base64url dari `meta.page.next_cursor`.
+      schema:
+        type: string
+    IdPath:
+      name: id
+      in: path
+      required: true
+      description: UUID sumber daya.
+      schema:
+        type: string
+        format: uuid
+    HandlePath:
+      name: handle
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/Handle'
+  headers:
+    X-Request-Id:
+      description: UUID korelasi; sama dengan `meta.request_id` / `error.request_id`.
+      schema:
+        type: string
+        format: uuid
+    X-Trace-Id:
+      description: W3C trace id 32 heksadesimal; sama dengan `error.trace_id`.
+      schema:
+        type: string
+        pattern: '^[0-9a-f]{32}$'
+  schemas:
+    Health:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [ok, ready, unavailable]
+    JWKSet:
+      type: object
+      additionalProperties: false
+      required: [keys]
+      properties:
+        keys:
+          type: array
+          items:
+            $ref: '#/components/schemas/JWK'
+    JWK:
+      type: object
+      additionalProperties: false
+      required: [kty, use, alg, kid, n, e]
+      properties:
+        kty:
+          type: string
+          const: RSA
+        use:
+          type: string
+          const: sig
+        alg:
+          type: string
+          const: RS256
+        kid:
+          type: string
+        n:
+          type: string
+          description: Modulus dalam base64url tanpa padding.
+        e:
+          type: string
+          description: Exponent dalam base64url tanpa padding.
+    SuccessEnvelope:
+      type: object
+      additionalProperties: false
+      required: [data, meta]
+      properties:
+        data:
+          description: Isi respons; skema konkret ditentukan oleh operasi.
+        meta:
+          $ref: '#/components/schemas/Meta'
+    Meta:
+      type: object
+      additionalProperties: false
+      required: [request_id]
+      properties:
+        request_id:
+          type: string
+          format: uuid
+        page:
+          $ref: '#/components/schemas/Page'
+        refresh_required:
+          type: boolean
+          description: Hanya pada `POST /api/v1/users/me/pseudonyms`.
+    Page:
+      type: object
+      additionalProperties: false
+      required: [limit, has_more]
+      properties:
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 50
+          default: 20
+        next_cursor:
+          type: string
+          description: Tidak ada bila `has_more=false`.
+        has_more:
+          type: boolean
+    ErrorEnvelope:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          $ref: '#/components/schemas/ErrorDetail'
+    ErrorDetail:
+      type: object
+      additionalProperties: false
+      required: [code, message, request_id, trace_id]
+      properties:
+        code:
+          $ref: '#/components/schemas/ErrorCode'
+        message:
+          type: string
+          description: Pesan berbahasa Indonesia; tanpa detail internal.
+        details:
+          type: array
+          items:
+            $ref: '#/components/schemas/FieldError'
+        request_id:
+          type: string
+          format: uuid
+        trace_id:
+          type: string
+          pattern: '^[0-9a-f]{32}$'
+    FieldError:
+      type: object
+      additionalProperties: false
+      required: [field, issue, message]
+      properties:
+        field:
+          type: string
+        issue:
+          type: string
+          description: Mis. REQUIRED, INVALID, LENGTH, COOLDOWN, OUT_OF_RANGE.
+        message:
+          type: string
+        available_at:
+          type: string
+          description: Hanya untuk `PSEUDONYM_COOLDOWN`.
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z$'
+    ErrorCode:
+      type: string
+      description: Konstanta mesin dari `pkg/httpx/envelope.go`.
+      enum:
+        - BAD_REQUEST
+        - VALIDATION_FAILED
+        - INVALID_CREDENTIALS
+        - UNAUTHENTICATED
+        - TOKEN_EXPIRED
+        - FORBIDDEN
+        - EMAIL_NOT_VERIFIED
+        - ACCOUNT_DISABLED
+        - NOT_FOUND
+        - CONFLICT
+        - PSEUDONYM_TAKEN
+        - PSEUDONYM_COOLDOWN
+        - DUPLICATE_REPORT
+        - ALREADY_RESOLVED
+        - RATE_LIMITED
+        - UPSTREAM_UNAVAILABLE
+        - INTERNAL
+    Timestamp:
+      type: string
+      description: UTC ISO 8601 dengan milidetik dan akhiran Z.
+      pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z$'
+    Handle:
+      type: string
+      minLength: 3
+      maxLength: 30
+      pattern: '^[A-Za-z0-9_]{3,30}$'
+    ActorRef:
+      type: string
+      pattern: '^act_[a-z2-7]{26}$'
+    Role:
+      type: string
+      enum: [USER, EXPERT, MODERATOR, ADMIN]
+    User:
+      type: object
+      additionalProperties: false
+      required: [id, email, role, email_verified]
+      properties:
+        id:
+          type: string
+          format: uuid
+        email:
+          type: string
+          format: email
+        role:
+          $ref: '#/components/schemas/Role'
+        email_verified:
+          type: boolean
+    Pseudonym:
+      type: object
+      additionalProperties: false
+      required: [id, handle, bio, avatar_url, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        handle:
+          $ref: '#/components/schemas/Handle'
+        bio:
+          type: [string, 'null']
+          maxLength: 300
+        avatar_url:
+          type: [string, 'null']
+          maxLength: 2048
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+    PseudonymList:
+      type: object
+      additionalProperties: false
+      required: [id, handle, bio, avatar_url, is_active, created_at, retired_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        handle:
+          $ref: '#/components/schemas/Handle'
+        bio:
+          type: [string, 'null']
+        avatar_url:
+          type: [string, 'null']
+        is_active:
+          type: boolean
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+        retired_at:
+          type: [string, 'null']
+          description: Waktu pensiun; bukan null bila `is_active=false`.
+    PseudonymProfile:
+      type: object
+      additionalProperties: false
+      required: [id, handle, bio, avatar_url, role, joined_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        handle:
+          $ref: '#/components/schemas/Handle'
+        bio:
+          type: [string, 'null']
+        avatar_url:
+          type: [string, 'null']
+        role:
+          $ref: '#/components/schemas/Role'
+        joined_at:
+          $ref: '#/components/schemas/Timestamp'
+    UserPseudonymData:
+      type: object
+      additionalProperties: false
+      required: [user, pseudonym]
+      properties:
+        user:
+          $ref: '#/components/schemas/User'
+        pseudonym:
+          $ref: '#/components/schemas/Pseudonym'
+    LoginData:
+      type: object
+      additionalProperties: false
+      required: [access_token, token_type, expires_in, user, pseudonym]
+      properties:
+        access_token:
+          type: string
+        token_type:
+          type: string
+          const: Bearer
+        expires_in:
+          type: integer
+          description: Detik hingga kedaluwarsa.
+        user:
+          $ref: '#/components/schemas/User'
+        pseudonym:
+          $ref: '#/components/schemas/Pseudonym'
+    CredentialsRequest:
+      type: object
+      additionalProperties: false
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          format: email
+          maxLength: 254
+        password:
+          type: string
+          description: Minimal 12 karakter dan maksimal 72 byte UTF-8 (batas bcrypt).
+          minLength: 12
+    EmailRequest:
+      type: object
+      additionalProperties: false
+      required: [email]
+      properties:
+        email:
+          type: string
+          format: email
+          maxLength: 254
+    TokenRequest:
+      type: object
+      additionalProperties: false
+      required: [token]
+      properties:
+        token:
+          type: string
+          minLength: 1
+    ResetRequest:
+      type: object
+      additionalProperties: false
+      required: [token, new_password]
+      properties:
+        token:
+          type: string
+          minLength: 1
+        new_password:
+          type: string
+          description: Minimal 12 karakter dan maksimal 72 byte UTF-8.
+          minLength: 12
+    ChangePasswordRequest:
+      type: object
+      additionalProperties: false
+      required: [current_password, new_password]
+      properties:
+        current_password:
+          type: string
+        new_password:
+          type: string
+          description: Minimal 12 karakter dan maksimal 72 byte UTF-8.
+          minLength: 12
+    ProfileRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        bio:
+          type: [string, 'null']
+          maxLength: 300
+          description: Diabaikan bila tidak dikirim; null menghapus nilai.
+        avatar_url:
+          type: [string, 'null']
+          maxLength: 2048
+          description: Harus http/https bila tidak null.
+    HandleRequest:
+      type: object
+      additionalProperties: false
+      required: [handle]
+      properties:
+        handle:
+          $ref: '#/components/schemas/Handle'
+    Category:
+      type: object
+      additionalProperties: false
+      required: [id, name, slug, description, color, border_color, parent_id, children]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        slug:
+          type: string
+        description:
+          type: [string, 'null']
+        color:
+          type: [string, 'null']
+        border_color:
+          type: [string, 'null']
+        parent_id:
+          type: [string, 'null']
+          format: uuid
+        children:
+          type: array
+          items:
+            $ref: '#/components/schemas/Category'
+    CategoryRef:
+      type: object
+      additionalProperties: false
+      required: [id, slug, name]
+      properties:
+        id:
+          type: string
+          format: uuid
+        slug:
+          type: string
+        name:
+          type: string
+    Author:
+      type: object
+      additionalProperties: false
+      required: [pseudonym_id, handle]
+      properties:
+        pseudonym_id:
+          type: string
+          format: uuid
+        handle:
+          $ref: '#/components/schemas/Handle'
+    Mode:
+      type: string
+      enum: [INFORMATIF, KLARIFIKATIF, EKSPLORATIF, EVALUATIF, ARGUMENTATIF, PRAKTIS]
+    Discipline:
+      type: string
+      enum: [BEBAS, RASIONAL, AKADEMIK, PROFESIONAL]
+    Discussion:
+      type: object
+      additionalProperties: false
+      required: [id, category, title, content, mode, discipline, author, score, comment_count, my_vote, is_hidden, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        category:
+          $ref: '#/components/schemas/CategoryRef'
+        title:
+          type: string
+          minLength: 5
+          maxLength: 200
+        content:
+          type: string
+          minLength: 10
+          maxLength: 20000
+        mode:
+          $ref: '#/components/schemas/Mode'
+        discipline:
+          $ref: '#/components/schemas/Discipline'
+        author:
+          $ref: '#/components/schemas/Author'
+        score:
+          type: integer
+        comment_count:
+          type: integer
+        my_vote:
+          type: integer
+          enum: [-1, 0, 1]
+        is_hidden:
+          type: boolean
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+        updated_at:
+          $ref: '#/components/schemas/Timestamp'
+    Comment:
+      type: object
+      additionalProperties: false
+      required: [id, discussion_id, parent_id, depth, author, content, score, my_vote, is_hidden, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        discussion_id:
+          type: string
+          format: uuid
+        parent_id:
+          type: [string, 'null']
+          format: uuid
+        depth:
+          type: integer
+          minimum: 0
+        author:
+          $ref: '#/components/schemas/Author'
+        content:
+          type: string
+          minLength: 1
+          maxLength: 5000
+        score:
+          type: integer
+        my_vote:
+          type: integer
+          enum: [-1, 0, 1]
+        is_hidden:
+          type: boolean
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+        updated_at:
+          $ref: '#/components/schemas/Timestamp'
+    CreateDiscussionRequest:
+      type: object
+      additionalProperties: false
+      required: [category_id, title, content, mode, discipline]
+      properties:
+        category_id:
+          type: string
+          format: uuid
+        title:
+          type: string
+          minLength: 5
+          maxLength: 200
+        content:
+          type: string
+          minLength: 10
+          maxLength: 20000
+        mode:
+          $ref: '#/components/schemas/Mode'
+        discipline:
+          $ref: '#/components/schemas/Discipline'
+    UpdateDiscussionRequest:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        title:
+          type: string
+          minLength: 5
+          maxLength: 200
+        content:
+          type: string
+          minLength: 10
+          maxLength: 20000
+        category_id:
+          type: string
+          format: uuid
+        mode:
+          $ref: '#/components/schemas/Mode'
+        discipline:
+          $ref: '#/components/schemas/Discipline'
+    CreateCommentRequest:
+      type: object
+      additionalProperties: false
+      required: [content]
+      properties:
+        content:
+          type: string
+          minLength: 1
+          maxLength: 5000
+        parent_id:
+          type: string
+          format: uuid
+    UpdateCommentRequest:
+      type: object
+      additionalProperties: false
+      required: [content]
+      properties:
+        content:
+          type: string
+          minLength: 1
+          maxLength: 5000
+    VoteRequest:
+      type: object
+      additionalProperties: false
+      required: [value]
+      properties:
+        value:
+          type: integer
+          enum: [-1, 0, 1]
+    VoteResult:
+      type: object
+      additionalProperties: false
+      required: [target_id, value, score]
+      properties:
+        target_id:
+          type: string
+          format: uuid
+        value:
+          type: integer
+          enum: [-1, 0, 1]
+        score:
+          type: integer
+    TargetType:
+      type: string
+      enum: [DISCUSSION, COMMENT]
+    ReasonCode:
+      type: string
+      enum: [SPAM, HARASSMENT, HATE, MISINFORMATION, ADULT, OTHER]
+    ReportStatus:
+      type: string
+      enum: [PENDING, RESOLVED, DISMISSED]
+    ActionType:
+      type: string
+      enum: [HIDE, UNHIDE]
+    Resolution:
+      type: string
+      enum: [ACTION_TAKEN, DISMISSED]
+    Report:
+      type: object
+      additionalProperties: false
+      required: [id, target_type, target_id, target_excerpt, reason_code, detail, status, resolution_note, created_at, resolved_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        target_type:
+          $ref: '#/components/schemas/TargetType'
+        target_id:
+          type: string
+          format: uuid
+        target_excerpt:
+          type: string
+          maxLength: 280
+        reason_code:
+          $ref: '#/components/schemas/ReasonCode'
+        detail:
+          type: [string, 'null']
+          maxLength: 500
+        status:
+          $ref: '#/components/schemas/ReportStatus'
+        resolution_note:
+          type: [string, 'null']
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+        resolved_at:
+          type: [string, 'null']
+    Moderator:
+      type: object
+      additionalProperties: false
+      required: [pseudonym_id, handle]
+      properties:
+        pseudonym_id:
+          type: string
+          format: uuid
+        handle:
+          $ref: '#/components/schemas/Handle'
+    Action:
+      type: object
+      additionalProperties: false
+      required: [id, action_type, target_type, target_id, report_id, reason_code, note, moderator, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        action_type:
+          $ref: '#/components/schemas/ActionType'
+        target_type:
+          $ref: '#/components/schemas/TargetType'
+        target_id:
+          type: string
+          format: uuid
+        report_id:
+          type: [string, 'null']
+          format: uuid
+        reason_code:
+          type: [string, 'null']
+        note:
+          type: [string, 'null']
+        moderator:
+          $ref: '#/components/schemas/Moderator'
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+    CreateReportRequest:
+      type: object
+      additionalProperties: false
+      required: [target_type, target_id, reason_code]
+      properties:
+        target_type:
+          $ref: '#/components/schemas/TargetType'
+        target_id:
+          type: string
+          format: uuid
+        reason_code:
+          $ref: '#/components/schemas/ReasonCode'
+        detail:
+          type: string
+          maxLength: 500
+    CreateActionRequest:
+      type: object
+      additionalProperties: false
+      required: [action_type, target_type, target_id, reason_code]
+      properties:
+        action_type:
+          $ref: '#/components/schemas/ActionType'
+        target_type:
+          $ref: '#/components/schemas/TargetType'
+        target_id:
+          type: string
+          format: uuid
+        reason_code:
+          $ref: '#/components/schemas/ReasonCode'
+        note:
+          type: string
+          maxLength: 1000
+        report_id:
+          type: string
+          format: uuid
+        action_id:
+          type: string
+          format: uuid
+          description: |
+            Kunci idempotensi opsional; lebih diutamakan daripada header
+            `Idempotency-Key`. Bila kosong, layanan membuat UUID.
+    ResolveReportRequest:
+      type: object
+      additionalProperties: false
+      required: [resolution]
+      properties:
+        resolution:
+          $ref: '#/components/schemas/Resolution'
+        note:
+          type: string
+          maxLength: 1000
+    ResolveReportData:
+      type: object
+      additionalProperties: false
+      required: [report, action]
+      properties:
+        report:
+          $ref: '#/components/schemas/Report'
+        action:
+          $ref: '#/components/schemas/Action'
+  responses:
+    Accepted:
+      description: Diterima untuk diproses; identik untuk semua email.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/SuccessEnvelope'
+              - type: object
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required: [accepted]
+                    properties:
+                      accepted:
+                        type: boolean
+                        const: true
+                required: [data]
+    BadRequest:
+      description: JSON rusak, field tidak dikenal, atau content type salah.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: BAD_REQUEST
+              message: Body JSON tidak valid.
+              request_id: 018f9f0a-7c11-7a1e-8b2c-5a9d0c21e7b5
+              trace_id: 4bf92f3577b34da6a3ce929d0e0e4736
+    BodyTooLarge:
+      description: Body melebihi 64 KB (`BAD_REQUEST`, HTTP 413).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    UnsupportedMediaType:
+      description: Content-Type bukan application/json (`BAD_REQUEST`, HTTP 415).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    ValidationFailed:
+      description: Field tidak valid (`VALIDATION_FAILED`).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: VALIDATION_FAILED
+              message: Permintaan tidak valid.
+              details:
+                - field: title
+                  issue: LENGTH
+                  message: Judul harus 5 sampai 200 karakter.
+              request_id: 018f9f0a-7c11-7a1e-8b2c-5a9d0c21e7b5
+              trace_id: 4bf92f3577b34da6a3ce929d0e0e4736
+    Unauthenticated:
+      description: Token/cookie tidak ada atau tidak valid (`UNAUTHENTICATED`).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    InvalidCredentials:
+      description: Email atau password salah (`INVALID_CREDENTIALS`).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: INVALID_CREDENTIALS
+              message: Email atau password salah.
+              request_id: 018f9f0a-7c11-7a1e-8b2c-5a9d0c21e7b5
+              trace_id: 4bf92f3577b34da6a3ce929d0e0e4736
+    Forbidden:
+      description: Role tidak mencukupi (`FORBIDDEN`).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    NotFound:
+      description: Sumber daya tidak ditemukan (`NOT_FOUND`).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    Conflict:
+      description: |
+        Konflik: email sudah terdaftar, token sudah dipakai, pseudonym taken,
+        laporan ganda, atau sudah diselesaikan (`CONFLICT` /
+        `PSEUDONYM_TAKEN` / `DUPLICATE_REPORT` / `ALREADY_RESOLVED`).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    ActionIdempotencyConflict:
+      description: |
+        Kunci idempotensi (`action_id` atau `Idempotency-Key`) sudah dipakai
+        untuk kombinasi `action_type`/`target_type`/`target_id` yang berbeda
+        (`CONFLICT`).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    PseudonymConflict:
+      description: Handle dipakai atau masih dalam masa cooldown 30 hari.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: PSEUDONYM_COOLDOWN
+              message: Pseudonym hanya dapat diganti setelah 30 hari.
+              details:
+                - field: handle
+                  issue: COOLDOWN
+                  message: Handle dapat dipakai kembali pada 2026-12-30T00:00:00.000Z
+                  available_at: 2026-12-30T00:00:00.000Z
+              request_id: 018f9f0a-7c11-7a1e-8b2c-5a9d0c21e7b5
+              trace_id: 4bf92f3577b34da6a3ce929d0e0e4736
+    RateLimited:
+      description: |
+        Terlalu banyak permintaan (`RATE_LIMITED`). Header `Retry-After` dan
+        `details[].message` memuat durasi.
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    UpstreamUnavailable:
+      description: Upstream tidak tersedia (`UPSTREAM_UNAVAILABLE`, HTTP 503).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    InternalError:
+      description: Kesalahan internal (`INTERNAL`); cause tidak diserialisasi.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'

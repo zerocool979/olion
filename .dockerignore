@@ -1,0 +1,27 @@
+# Keep the Go build context minimal and reproducible.
+# Only go.mod/go.sum, pkg/** and services/** are needed by the service images.
+*
+!go.mod
+!go.sum
+!pkg/
+!pkg/**
+!services/
+!services/**
+
+# Explicitly excluded even if the whitelist above is loosened later.
+.git/
+.gitignore
+.env
+.env.*
+**/.mail/
+**/node_modules/
+**/.next/
+**/dist/
+**/build/
+**/out/
+**/coverage.*
+**/*.log
+**/*.test
+**/*.out
+**/tmp/
+**/temp/

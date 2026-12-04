@@ -4,9 +4,6 @@ on:
   push:
     branches:
       - security/vapt-remediation-2026-11
-  pull_request:
-    branches:
-      - main
 
 permissions:
   contents: write

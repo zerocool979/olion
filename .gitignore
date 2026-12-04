@@ -46,8 +46,45 @@ backend/Dockerfile
 .vscode/settings.json
 .idea/
 
-# Docker
-docker-compose.yml
+# Docker (compose files are tracked; service Dockerfiles are tracked)
+# docker-compose.yml and compose.yaml are intentionally NOT ignored.
+
+# Go build/test artifacts
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.out
+coverage.txt
+go.work
+go.work.sum
+/bin/
+/cmd/
+
+# Local temp / dev mail sink
+tmp/
+temp/
+*.tmp
+*.swp
+*~
+.mail/
+**/.mail/
+
+# SQL sources under db/ are intentionally tracked; do not add *.sql here.
 
 # Base Knowladge
 backend/uploads
+
+# Maven build artifacts
+**/target/
+
+# Playwright artifacts
+**/test-results/
+**/playwright-report/
+
+# Python bytecode
+__pycache__/
+*.py[cod]

@@ -1,0 +1,44 @@
+spring:
+  application:
+    name: olion-analytics-processor
+  datasource:
+    url: ${ANALYTICS_DATABASE_URL:jdbc:postgresql://localhost:5433/olion_analytics}
+    username: ${ANALYTICS_DB_USER:analytics_writer}
+    password: ${ANALYTICS_DB_PASSWORD:}
+    hikari:
+      maximum-pool-size: ${ANALYTICS_DB_MAX_POOL_SIZE:8}
+  kafka:
+    bootstrap-servers: ${KAFKA_BROKERS:localhost:9092}
+    consumer:
+      group-id: ${ANALYTICS_CONSUMER_GROUP:olion-analytics-processor}
+      auto-offset-reset: earliest
+      enable-auto-commit: false
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      properties:
+        max.poll.records: ${KAFKA_MAX_POLL_RECORDS:50}
+    listener:
+      ack-mode: MANUAL
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+      acks: all
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+  endpoint:
+    health:
+      probes:
+        enabled: true
+
+olion:
+  kafka:
+    domain-topic: ${KAFKA_TOPIC:olion.domain.events.v1}
+    domain-dlq-topic: ${KAFKA_DLQ_TOPIC:olion.domain.events.dlq.v1}
+    log-topic: ${KAFKA_LOG_TOPIC:olion.system.logs.v1}
+    log-dlq-topic: ${KAFKA_LOG_DLQ_TOPIC:olion.system.logs.dlq.v1}
+  processor:
+    max-event-bytes: ${MAX_EVENT_BYTES:16384}

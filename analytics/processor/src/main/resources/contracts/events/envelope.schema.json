@@ -1,0 +1,125 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "envelope.schema.json",
+  "title": "OLION frozen domain event envelope (pkg/outbox.Event)",
+  "description": "Envelope yang sama untuk semua 12 event domain. Diturunkan langsung dari struct pkg/outbox.Event di services Go dan bagian 8.1 Phase 0. event_id dibuat saat baris outbox ditulis (UUID v7), bukan saat dikirim ke Kafka. Payload tidak boleh memuat data privat; pemeriksaan diterapkan secara rekursif oleh outbox.Event.Validate.",
+  "$ref": "#/$defs/envelope",
+  "$defs": {
+    "envelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "event_id",
+        "event_type",
+        "schema_version",
+        "occurred_at",
+        "producer",
+        "aggregate_type",
+        "aggregate_id",
+        "actor_ref",
+        "trace_id",
+        "payload"
+      ],
+      "properties": {
+        "event_id": {
+          "type": "string",
+          "format": "uuid",
+          "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$",
+          "description": "UUID v1-v8; Implementasi memakai v7. Kunci deduplikasi konsumen."
+        },
+        "event_type": {
+          "type": "string",
+          "pattern": "^[a-z_]+\\.[a-z_]+$",
+          "description": "Harus salah satu dari 12 tipe pada domain-events.schema.json."
+        },
+        "schema_version": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1
+        },
+        "occurred_at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+          "description": "UTC ISO 8601 dengan milidetik dan akhiran Z."
+        },
+        "producer": {
+          "type": "string",
+          "enum": ["auth-service", "discussion-service", "moderation-service"],
+          "description": "Deployable yang menulis baris outbox; tidak sama dengan outbox-publisher."
+        },
+        "aggregate_type": {
+          "type": "string",
+          "enum": ["user", "pseudonym", "discussion", "comment", "vote", "report", "moderation_action"]
+        },
+        "aggregate_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "Message key Kafka. Untuk aggregate user, nilainya actor_ref (bukan user ID)."
+        },
+        "actor_ref": {
+          "description": "Referensi pseudonim pelaku; act_ + 26 karakter [a-z2-7].",
+          "oneOf": [
+            { "type": "null" },
+            { "type": "string", "pattern": "^act_[a-z2-7]{26}$" }
+          ]
+        },
+        "trace_id": {
+          "description": "W3C trace id 32 heksadesimal dari request pemicu.",
+          "oneOf": [
+            { "type": "null" },
+            { "type": "string", "pattern": "^[0-9a-f]{32}$" }
+          ]
+        },
+        "payload": {
+          "allOf": [
+            { "$ref": "#/$defs/noPrivateFields" },
+            {
+              "type": "object",
+              "minProperties": 1,
+              "description": "Objek JSON; skema per event_type ada di domain-events.schema.json."
+            }
+          ]
+        }
+      }
+    },
+    "privateFieldName": {
+      "enum": ["password", "token", "email", "ip", "user_id", "title", "content", "note", "detail", "bio"]
+    },
+    "noPrivateFields": {
+      "type": "object",
+      "not": {
+        "anyOf": [
+          { "required": ["password"] },
+          { "required": ["token"] },
+          { "required": ["email"] },
+          { "required": ["ip"] },
+          { "required": ["user_id"] },
+          { "required": ["title"] },
+          { "required": ["content"] },
+          { "required": ["note"] },
+          { "required": ["detail"] },
+          { "required": ["bio"] }
+        ]
+      },
+      "additionalProperties": { "$ref": "#/$defs/safeValue" }
+    },
+    "safeValue": {
+      "oneOf": [
+        { "type": "null" },
+        { "type": "string" },
+        { "type": "number" },
+        { "type": "boolean" },
+        { "type": "array", "items": { "$ref": "#/$defs/safeValue" } },
+        { "$ref": "#/$defs/noPrivateFields" }
+      ]
+    }
+  },
+  "x-contract-notes": {
+    "frozen": true,
+    "producer_validation": "pkg/outbox.Event.Validate menolak field privat secara rekursif sebelum INSERT ke outbox.",
+    "consumer_validation": "Validasi runtime terhadap skema konkret dan pemetaan ke tabel analytics adalah milik Person 2; belum diverifikasi oleh kontrak ini.",
+    "kafka_key": "aggregate_id",
+    "max_envelope_bytes": 16384
+  }
+}
