@@ -39,6 +39,10 @@ jobs:
           if [ -n "$unformatted" ]; then
             echo "The following files are not gofmt-clean:"
             echo "$unformatted"
+            while IFS= read -r file; do
+              echo "=== gofmt diff: $file ==="
+              gofmt -d "$file"
+            done <<< "$unformatted"
             exit 1
           fi
           echo "gofmt: clean"

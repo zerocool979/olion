@@ -43,6 +43,7 @@
   "license": "ISC",
   "description": "",
   "overrides": {
-    "qs": "^6.17.1"
+    "qs": "^6.17.1",
+    "ws": "^8.23.1"
   }
 }

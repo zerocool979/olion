@@ -23,6 +23,7 @@
     "tailwindcss": "^4.1.18"
   },
   "overrides": {
-    "postcss": "$postcss"
+    "postcss": "$postcss",
+    "ws": "^8.23.1"
   }
 }
