@@ -38,6 +38,12 @@ def main() -> int:
         "OUTBOX_DB_PASSWORD", "GATEWAY_PORT", "APP_ENV", "ENVIRONMENT",
         "JWT_PRIVATE_KEY_PEM", "JWT_PRIVATE_KEY_FILE", "ACTOR_REF_SECRET",
         "ACTOR_REF_SECRET_FILE",
+        # Analytics processor/API environment is consumed by Java services,
+        # not by Go config readers scanned above.
+        "ANALYTICS_POSTGRES_DB", "ANALYTICS_POSTGRES_USER", "ANALYTICS_POSTGRES_PASSWORD",
+        "ANALYTICS_WRITER_DB_PASSWORD", "ANALYTICS_READER_DB_PASSWORD", "ANALYTICS_DATABASE_URL",
+        "ANALYTICS_DB_USER", "ANALYTICS_DB_PASSWORD", "ANALYTICS_API_DB_USER",
+        "ANALYTICS_API_DB_PASSWORD", "ANALYTICS_CONSUMER_GROUP", "ANALYTICS_HTTP_PORT",
     }
 
     missing = sorted(key for key in keys if key not in example)
