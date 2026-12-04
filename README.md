@@ -79,10 +79,15 @@ korelasi: `X-Request-Id`, `X-Trace-Id`, `Traceparent`.
 ## Pengujian
 
 ```bash
-# Go: gofmt, build, vet, unit + integration (butuh DSN TEST_* bila ingin penuh)
+# Go: gofmt, build, vet, unit + integration (wajib semua TEST_*_DATABASE_URL)
 docker run --rm --network olion-net \
   -v "$PWD":/src -v olion-gomod:/go/pkg/mod -v olion-gocache:/root/.cache/go-build \
-  -w /src golang:1.24-alpine sh tests/run-all.sh
+  -w /src golang:1.27.4-alpine sh tests/run-all.sh
+
+Sebelum perintah Go, ekspor lima DSN pengujian (`TEST_ADMIN_DATABASE_URL`,
+`TEST_AUTH_DATABASE_URL`, `TEST_DISCUSSION_DATABASE_URL`,
+`TEST_MODERATION_DATABASE_URL`, dan `TEST_OUTBOX_DATABASE_URL`) ke database
+pengujian yang terisolasi. Skrip sengaja gagal bila salah satunya tidak tersedia.
 
 # Kontrak, route, dan .env.example
 python -m pip install -r tests/contracts/requirements.txt

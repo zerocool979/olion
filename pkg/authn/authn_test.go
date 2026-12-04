@@ -5,8 +5,10 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -120,5 +122,69 @@ func TestJWKSShape(t *testing.T) {
 	keys := doc["keys"].([]map[string]any)
 	if keys[0]["kty"] != "RSA" || keys[0]["alg"] != "RS256" || keys[0]["kid"] != "kid-1" {
 		t.Fatalf("unexpected jwks: %+v", doc)
+	}
+}
+
+ 
+func TestJWKSProviderFailsClosedWhenStaleKeyRefreshFails(t *testing.T) {
+	key := testKey(t)
+	const kid = "stale-key"
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			_ = json.NewEncoder(w).Encode(JWKS(kid, &key.PublicKey))
+			return
+		}
+		http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	provider := NewJWKSProvider(srv.URL, srv.Client())
+	cached, err := provider.Key(context.Background(), kid)
+	if err != nil || cached == nil {
+		t.Fatalf("prime JWKS cache: key=%v err=%v", cached, err)
+	}
+
+	provider.mu.Lock()
+	provider.ttl = -time.Second
+	provider.lastTry = time.Time{}
+	provider.mu.Unlock()
+
+	refreshed, err := provider.Key(context.Background(), kid)
+	if err == nil || refreshed != nil {
+		t.Fatalf("stale key must not be returned after refresh failure: key=%v err=%v", refreshed, err)
+	}
+	if got := requests.Load(); got != 2 {
+		t.Fatalf("JWKS requests = %d, want 2", got)
+	}
+}
+
+func TestJWKSProviderFailsClosedWhenStaleRefreshIsRateLimited(t *testing.T) {
+	key := testKey(t)
+	const kid = "rate-limited-key"
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		_ = json.NewEncoder(w).Encode(JWKS(kid, &key.PublicKey))
+	}))
+	defer srv.Close()
+
+	provider := NewJWKSProvider(srv.URL, srv.Client())
+	cached, err := provider.Key(context.Background(), kid)
+	if err != nil || cached == nil {
+		t.Fatalf("prime JWKS cache: key=%v err=%v", cached, err)
+	}
+
+	provider.mu.Lock()
+	provider.ttl = -time.Second
+	provider.lastTry = time.Now()
+	provider.mu.Unlock()
+
+	refreshed, err := provider.Key(context.Background(), kid)
+	if !errors.Is(err, errJWKSRefreshRateLimited) || refreshed != nil {
+		t.Fatalf("rate-limited stale lookup must fail closed: key=%v err=%v", refreshed, err)
+	}
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("JWKS requests = %d, want 1 (refresh throttled)", got)
 	}
 }

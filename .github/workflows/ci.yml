@@ -25,10 +25,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Go 1.24
+      - name: Set up Go 1.27.4
         uses: actions/setup-go@v5
         with:
-          go-version: "1.24"
+          go-version: "1.27.4"
           cache: true
 
       - name: gofmt check
@@ -114,10 +114,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Go 1.24
+      - name: Set up Go 1.27.4
         uses: actions/setup-go@v5
         with:
-          go-version: "1.24"
+          go-version: "1.27.4"
           cache: true
 
       - name: Install SQL tools
@@ -164,15 +164,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [ -z "${TEST_AUTH_DATABASE_URL:-}" ] && \
-             [ -z "${TEST_DISCUSSION_DATABASE_URL:-}" ] && \
-             [ -z "${TEST_MODERATION_DATABASE_URL:-}" ] && \
-             [ -z "${TEST_OUTBOX_DATABASE_URL:-}" ] && \
-             [ -z "${TEST_ADMIN_DATABASE_URL:-}" ]; then
-            echo "DSNs absent: tagged integration tests will self-skip."
-          else
-            echo "DSNs present: running tagged integration tests."
-          fi
+          for name in TEST_ADMIN_DATABASE_URL TEST_AUTH_DATABASE_URL TEST_DISCUSSION_DATABASE_URL TEST_MODERATION_DATABASE_URL TEST_OUTBOX_DATABASE_URL; do
+            if [ -z "${!name:-}" ]; then
+              echo "Required integration test DSN is missing: ${name}" >&2
+              exit 1
+            fi
+          done
           go test -count=1 -tags=integration ./...
 
   config-validation:

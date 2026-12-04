@@ -3,7 +3,7 @@
 ## 1. Prasyarat
 
 - Docker + Docker Compose plugin (untuk stack lokal).
-- Go 1.24 (untuk build/test di luar kontainer).
+- Go 1.27.4 (untuk build/test di luar kontainer).
 - Secret values tidak boleh disimpan di repository. Salin `.env.example` ke
   `.env` dan isi semua variabel yang ditandai wajib.
 

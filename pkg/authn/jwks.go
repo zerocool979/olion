@@ -17,6 +17,9 @@ import (
 // ErrUnknownKey indicates that the JWKS does not contain the token kid.
 var ErrUnknownKey = errors.New("unknown jwt key id")
 
+// errJWKSRefreshRateLimited indicates that a stale cache cannot be refreshed yet.
+var errJWKSRefreshRateLimited = errors.New("jwks refresh rate limited")
+
 type jwk struct {
 	Kty string `json:"kty"`
 	Kid string `json:"kid"`
@@ -67,9 +70,8 @@ func (p *JWKSProvider) Key(ctx context.Context, kid string) (*rsa.PublicKey, err
 
 	// Unknown key or stale cache: refresh once.
 	if err := p.refresh(ctx); err != nil {
-		if ok {
-			return key, nil
-		}
+		// A stale cached key may have been revoked. Fail closed when the
+		// authority cannot confirm the current JWKS; never verify with stale data.
 		return nil, err
 	}
 	p.mu.RLock()
@@ -85,7 +87,7 @@ func (p *JWKSProvider) refresh(ctx context.Context) error {
 	p.mu.Lock()
 	if time.Since(p.lastTry) < 2*time.Second {
 		p.mu.Unlock()
-		return nil
+		return errJWKSRefreshRateLimited
 	}
 	p.lastTry = time.Now()
 	p.mu.Unlock()
