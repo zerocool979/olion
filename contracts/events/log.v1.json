@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "log.v1.json",
+  "title": "OLION system log envelope (pkg/logx.Envelope)",
+  "description": "Envelope log terstruktur untuk topik olion.system.logs.v1. Diturunkan dari pkg/logx.Envelope di services Go. Producer mengirim JSON UTF-8; field sensitif (password, token, email, ip, user_agent, secret, private_key, dll.) disaring sebelum emit.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "log_id",
+    "logged_at",
+    "level",
+    "service",
+    "environment",
+    "message",
+    "trace_id",
+    "request_id",
+    "fields"
+  ],
+  "properties": {
+    "log_id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "UUID v7 (fallback v4) per baris log."
+    },
+    "logged_at": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+      "description": "UTC ISO 8601 dengan milidetik dan akhiran Z."
+    },
+    "level": {
+      "type": "string",
+      "enum": [
+        "DEBUG",
+        "INFO",
+        "WARN",
+        "ERROR"
+      ]
+    },
+    "service": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Nama deployable producer; juga dipakai sebagai key Kafka."
+    },
+    "environment": {
+      "type": "string",
+      "minLength": 1
+    },
+    "message": {
+      "type": "string",
+      "maxLength": 2048
+    },
+    "trace_id": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        }
+      ]
+    },
+    "request_id": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      ]
+    },
+    "fields": {
+      "type": "object",
+      "description": "Metadata terstruktur; field sensitif dihapus oleh sanitizer logx.",
+      "additionalProperties": true
+    }
+  },
+  "x-contract-notes": {
+    "owner": "person-2",
+    "producer_behavior": "stdout adalah sumber kebenaran; publish Kafka best-effort, non-blocking, drop-on-full.",
+    "topic": "olion.system.logs.v1",
+    "kafka_key": "service"
+  }
+}

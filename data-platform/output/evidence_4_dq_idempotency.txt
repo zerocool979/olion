@@ -1,0 +1,83 @@
+=== DATA QUALITY CHECK (silver, dt=2026-12-05) ===
+{
+  "dt": "2026-12-05",
+  "total_rows": 12,
+  "null_event_id": 0,
+  "duplicate_event_id": 0,
+  "invalid_event_type": 0,
+  "invalid_occurred_at": 0,
+  "checks": {
+    "no_null_or_duplicate_event_id": true,
+    "all_event_type_valid_and_occurred_at_valid": true
+  },
+  "bad_examples": []
+}
+
+=== IDEMPOTENCY PROOF (run-1 vs run-2, gold) ===
+{
+  "dt": "2026-12-05",
+  "same_daily_activity_summary": true,
+  "same_moderation_summary": true,
+  "daily_run1": [
+    {
+      "dt": "2026-12-05 00:00:00",
+      "total_events": 12,
+      "unique_events": 12,
+      "unique_actors": 3,
+      "discussions_created": 2.0,
+      "comments_created": 2.0,
+      "votes_cast": 1.0,
+      "reports_submitted": 1.0,
+      "moderation_actions": 1.0,
+      "login_succeeded": 1.0
+    }
+  ],
+  "daily_run2": [
+    {
+      "dt": "2026-12-05 00:00:00",
+      "total_events": 12,
+      "unique_events": 12,
+      "unique_actors": 3,
+      "discussions_created": 2.0,
+      "comments_created": 2.0,
+      "votes_cast": 1.0,
+      "reports_submitted": 1.0,
+      "moderation_actions": 1.0,
+      "login_succeeded": 1.0
+    }
+  ],
+  "moderation_run1": [
+    {
+      "dt": "2026-12-05 00:00:00",
+      "event_type": "comment.deleted",
+      "event_count": 1
+    },
+    {
+      "dt": "2026-12-05 00:00:00",
+      "event_type": "moderation.action_recorded",
+      "event_count": 1
+    },
+    {
+      "dt": "2026-12-05 00:00:00",
+      "event_type": "report.submitted",
+      "event_count": 1
+    }
+  ],
+  "moderation_run2": [
+    {
+      "dt": "2026-12-05 00:00:00",
+      "event_type": "comment.deleted",
+      "event_count": 1
+    },
+    {
+      "dt": "2026-12-05 00:00:00",
+      "event_type": "moderation.action_recorded",
+      "event_count": 1
+    },
+    {
+      "dt": "2026-12-05 00:00:00",
+      "event_type": "report.submitted",
+      "event_count": 1
+    }
+  ]
+}

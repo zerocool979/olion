@@ -68,7 +68,7 @@ topics:
     retention: 3d
     cleanup_policy: delete
     key: nama service (field `service` di envelope log)
-    payload_schema: pending - format envelope log PDF bagian 8.3, skema akan disediakan Person 2
+    payload_schema: contracts/events/log.v1.json
     producers:
       - name: gateway
         owner: person-1
