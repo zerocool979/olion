@@ -1,0 +1,13 @@
+=== GOLD QUERY: daily_activity_summary (dt=2026-12-05) ===
+        dt  total_events  unique_events  unique_actors  discussions_created  comments_created  votes_cast  reports_submitted  moderation_actions  login_succeeded
+2026-12-05            12             12              3                  2.0               2.0         1.0                1.0                 1.0              1.0
+
+=== GOLD QUERY: moderation_summary (dt=2026-12-05) ===
+        dt                 event_type  event_count
+2026-12-05            comment.deleted            1
+2026-12-05 moderation.action_recorded            1
+2026-12-05           report.submitted            1
+
+=== BUSINESS ANSWER (OLION) ===
+Aktivitas 2026-12-05: 12 event unik dari 3 aktor; 2 diskusi dibuat, 2 komentar, 1 vote, 1 laporan, 1 aksi moderasi, 1 login sukses.
+Moderasi: 1 comment.deleted, 1 moderation.action_recorded, 1 report.submitted.
