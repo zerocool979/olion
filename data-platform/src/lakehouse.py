@@ -2,7 +2,7 @@
 import json
 import os
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import duckdb
@@ -10,6 +10,11 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 from minio import Minio
+
+try:
+    from .path_safety import validate_pipeline_date
+except ImportError:
+    from path_safety import validate_pipeline_date
 
 try:
     from .config import (
@@ -58,10 +63,12 @@ def lake_root() -> Path:
 
 
 def part_path(layer: str, table: str, dt: str) -> str:
+    dt = validate_pipeline_date(dt)
     return f"{layer}/{table}/dt={dt}"
 
 
 def local_part_dir(layer: str, table: str, dt: str) -> Path:
+    dt = validate_pipeline_date(dt)
     d = lake_root() / layer / table / f"dt={dt}"
     d.mkdir(parents=True, exist_ok=True)
     return d
@@ -112,6 +119,7 @@ def list_objects(client: Minio, prefix: str, bucket: str = MINIO_BUCKET):
 
 def bronze_ingest_from_kafka(dt: str, max_messages: int = 500, timeout_ms: int = 8000):
     """Consume OLION domain events from Kafka and land them as raw JSONL in bronze."""
+    dt = validate_pipeline_date(dt)
     from kafka import KafkaConsumer
     try:
         from .config import KAFKA_BOOTSTRAP_SERVERS, KAFKA_CONSUMER_GROUP, KAFKA_AUTO_OFFSET_RESET
@@ -197,6 +205,7 @@ def bronze_ingest_from_kafka(dt: str, max_messages: int = 500, timeout_ms: int =
 
 def make_sample_events(dt: str):
     """Create realistic OLION domain events for the given dt (simulator for local test)."""
+    dt = validate_pipeline_date(dt)
     base = datetime.fromisoformat(dt + "T08:00:00+00:00")
     def ts(minute, sec=0):
         return (base.replace(minute=minute, second=sec)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
@@ -237,6 +246,7 @@ def make_sample_events(dt: str):
 
 
 def produce_sample_events(dt: str, bootstrap: str = None, topic: str = None):
+    dt = validate_pipeline_date(dt)
     from kafka import KafkaProducer
     try:
         from .config import KAFKA_BOOTSTRAP_SERVERS, KAFKA_TOPIC
@@ -262,6 +272,7 @@ def produce_sample_events(dt: str, bootstrap: str = None, topic: str = None):
 
 def bronze_from_simulator(dt: str):
     """Fallback: write simulator events directly as bronze (same schema/metadata)."""
+    dt = validate_pipeline_date(dt)
     events = make_sample_events(dt)
     ingested_at = utc_now_iso()
     rows = []
@@ -281,6 +292,7 @@ def bronze_from_simulator(dt: str):
 
 def run_silver(dt: str):
     """Read bronze for dt, clean/dedup/validate, write silver parquet partition (idempotent overwrite)."""
+    dt = validate_pipeline_date(dt)
     bronze_file = local_part_dir("bronze", "events", dt) / "events.jsonl"
     if not bronze_file.exists():
         raise FileNotFoundError(f"bronze missing: {bronze_file}")
@@ -339,12 +351,13 @@ def run_silver(dt: str):
 
 def run_gold(dt: str):
     """Build gold aggregates from silver (idempotent overwrite per dt)."""
+    dt = validate_pipeline_date(dt)
     silver_file = local_part_dir("silver", "events", dt) / "events.parquet"
     if not silver_file.exists():
         raise FileNotFoundError(f"silver missing: {silver_file}")
     con = duckdb.connect()
     con.execute("PRAGMA threads=2")
-    con.execute(f"CREATE VIEW silver_events AS SELECT * FROM read_parquet('{silver_file.as_posix()}')")
+    con.read_parquet(str(silver_file)).create_view("silver_events")
 
     cols = [r[1] for r in con.execute("PRAGMA table_info('silver_events')").fetchall()]
     actor_expr = "COUNT(DISTINCT actor_ref)" if "actor_ref" in cols else "0"
@@ -401,11 +414,12 @@ def run_gold(dt: str):
 
 def data_quality_check(dt: str):
     """Run DQ checks on silver. Raises on failure. Returns results dict."""
+    dt = validate_pipeline_date(dt)
     silver_file = local_part_dir("silver", "events", dt) / "events.parquet"
     if not silver_file.exists():
         raise FileNotFoundError(f"silver missing: {silver_file}")
     con = duckdb.connect()
-    con.execute(f"CREATE VIEW s AS SELECT * FROM read_parquet('{silver_file.as_posix()}')")
+    con.read_parquet(str(silver_file)).create_view("s")
     total = con.execute("SELECT COUNT(*) FROM s").fetchone()[0]
     null_ids = con.execute("SELECT COUNT(*) FROM s WHERE event_id IS NULL OR trim(CAST(event_id AS VARCHAR)) = ''").fetchone()[0]
     dup_ids = con.execute("SELECT COUNT(*) FROM (SELECT event_id, COUNT(*) c FROM s GROUP BY 1 HAVING COUNT(*)>1)").fetchone()[0]
@@ -436,17 +450,21 @@ def data_quality_check(dt: str):
 
 
 def query_gold(dt: str):
+    dt = validate_pipeline_date(dt)
     gold_file = local_part_dir("gold", "daily_activity_summary", dt) / "part-000.parquet"
     mod_file = local_part_dir("gold", "moderation_summary", dt) / "part-000.parquet"
     con = duckdb.connect()
-    daily = con.execute(f"SELECT * FROM read_parquet('{gold_file.as_posix()}')").df()
-    moderation = con.execute(f"SELECT * FROM read_parquet('{mod_file.as_posix()}') ORDER BY event_type").df()
+    daily = con.read_parquet(str(gold_file)).df()
+    moderation_relation = con.read_parquet(str(mod_file))
+    moderation_relation.create_view("moderation_summary")
+    moderation = con.execute("SELECT * FROM moderation_summary ORDER BY event_type").df()
     con.close()
     return daily, moderation
 
 
 def prove_idempotency(dt: str):
     """Compare gold outputs after existing run vs a re-run. Assumes run_gold already ran once."""
+    dt = validate_pipeline_date(dt)
     daily1, mod1 = query_gold(dt)
     run_gold(dt)  # second run
     daily2, mod2 = query_gold(dt)

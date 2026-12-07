@@ -1,10 +1,17 @@
-import duckdb, os
-base = os.getenv('LOCAL_DATA_DIR','./data-platform/.lake')
-dt = os.getenv('PIPELINE_DATE','2026-12-05')
-con = duckdb.connect()
-print('=== daily_activity_summary ===')
-print(con.execute(f"SELECT * FROM read_parquet('{base}/gold/daily_activity_summary/dt={dt}/part-000.parquet')").df().to_string(index=False))
-print()
-print('=== moderation_summary ===')
-print(con.execute(f"SELECT * FROM read_parquet('{base}/gold/moderation_summary/dt={dt}/part-000.parquet') ORDER BY event_type").df().to_string(index=False))
-con.close()
+import os
+
+from lakehouse import query_gold
+
+
+def main():
+    dt = os.getenv("PIPELINE_DATE", "2026-12-05")
+    daily, moderation = query_gold(dt)
+    print("=== daily_activity_summary ===")
+    print(daily.to_string(index=False))
+    print()
+    print("=== moderation_summary ===")
+    print(moderation.to_string(index=False))
+
+
+if __name__ == "__main__":
+    main()
