@@ -101,7 +101,7 @@ export default function Discussions() {
       .catch(() => {})
       .finally(() => setCatsLoading(false))
 
-    api.get('/discussions?sort=votes&limit=5')
+    api.get('/discussions?sort=top&limit=5')
       .then(r => { const d = r.data?.data ?? r.data ?? []; setTrending(Array.isArray(d) ? d : []) })
       .catch(() => {})
   }, [])
@@ -205,7 +205,7 @@ export default function Discussions() {
   }
 
   const handleVote = useCallback(async (post, liked) => {
-    try { await api.post('/votes', { discussionId: post.id, value: liked ? 1 : 0 }) }
+    try { await api.put(`/discussions/${post.id}/vote`, { value: liked ? 1 : 0 }) }
     catch (err) { console.error(err) }
   }, [])
 

@@ -187,7 +187,7 @@ export default function PublicProfile() {
   }, [followLoading, isFollowing, profile])
 
   const handleVote = useCallback(async (post, liked) => {
-    try { await api.post('/votes', { discussionId: post.id, value: liked ? 1 : 0 }) } catch {}
+    try { await api.put(`/discussions/${post.id}/vote`, { value: liked ? 1 : 0 }) } catch {}
   }, [])
 
   /* ── derived ── */

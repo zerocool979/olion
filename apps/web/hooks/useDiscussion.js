@@ -1,23 +1,19 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { useRouter } from 'next/router'
 import api from '../lib/api'
+import {
+  adaptDiscussion,
+  adaptComment,
+  buildDiscussionComments,
+  appendReply,
+  updateCommentInTree,
+  removeCommentFromTree,
+  extractCommentVotes,
+  normaliseVote,
+} from '../lib/olionApi'
 
 function normalise(res) {
   return res?.data?.data ?? res?.data ?? null
-}
-
-// Menyusun peta { commentId: userVote } secara rekursif dari komentar + balasan
-function extractCommentVotes(comments = []) {
-  const map = {}
-  for (const c of comments) {
-    if (c.userVote != null) map[c.id] = c.userVote
-    if (c.replies) {
-      for (const r of c.replies) {
-        if (r.userVote != null) map[r.id] = r.userVote
-      }
-    }
-  }
-  return map
 }
 
 export function useDiscussion(id) {
@@ -62,62 +58,81 @@ export function useDiscussion(id) {
     toastTimer.current = setTimeout(() => setToastState(null), 3500)
   }, [])
 
+  /* ── initial load ────────────────────────────────────────────────────── *
+   * The gateway returns a discussion DTO and a *separate* comment feed, and
+   * the old code expected the detail response to embed `comments` and to use
+   * `_count`/`userVote`. We now adapt both responses here so the rest of the
+   * hook (and every component) keeps operating on the legacy shape.        */
   useEffect(() => {
     if (!id) return
     let alive = true
     setLoading(true)
     setError('')
 
-    api.get(`/discussions/${id}`)
-      .then(res => {
+    ;(async () => {
+      try {
+        const discRes = await api.get(`/discussions/${id}`)
         if (!alive) return
-        const d = normalise(res)
-        if (!d) {
+        const view = adaptDiscussion(normalise(discRes))
+        if (!view) {
           setError('Diskusi tidak ditemukan.')
           return
         }
-        setDiscussion(d)
-        setComments(d.comments ?? [])
-        setVoteCount(d._count?.votes ?? 0)
-        setVoteState(d.userVote ?? null)
-        setIsBookmarked(!!d.isBookmarked)
-        setCommentVotes(extractCommentVotes(d.comments ?? []))
-      })
-      .catch((err) => {
+        setDiscussion(view)
+        setVoteCount(view._count?.votes ?? 0)
+        setVoteState(view.userVote ?? null)
+        setIsBookmarked(!!view.isBookmarked)
+
+        // Comments are fetched separately; failures must not hide the post.
+        try {
+          const comRes = await api.get(`/discussions/${id}/comments`, {
+            params: { limit: 50 },
+          })
+          if (!alive) return
+          const tree = buildDiscussionComments(normalise(comRes), id)
+          setComments(tree)
+          setCommentVotes(extractCommentVotes(tree))
+        } catch (_) {
+          if (!alive) return
+          setComments([])
+          setCommentVotes({})
+        }
+      } catch (err) {
         if (!alive) return
         if (err.response?.status === 404) {
           setError('Diskusi tidak ditemukan.')
         } else {
           setError('Gagal memuat diskusi. Periksa koneksi kamu dan coba lagi.')
         }
-      })
-      .finally(() => {
+      } finally {
         if (alive) setLoading(false)
-      })
+      }
+    })()
 
     return () => { alive = false }
   }, [id])
 
+  /* ── vote diskusi (PUT /discussions/{id}/vote) ───────────────────────── */
   const handleVote = useCallback(async (value) => {
     if (votePending) return
-    const next = voteState === value ? null : value
-    const delta = (next === null ? 0 : next) - (voteState === null ? 0 : voteState)
+    const previous = voteState ?? 0
+    const next = previous === value ? 0 : value
+    const delta = next - previous
 
-    setVoteState(next)
-    setVoteCount(c => c + delta)
+    setVoteState(normaliseVote(next))
+    setVoteCount((c) => c + delta)
     setVotePending(true)
 
     try {
-      await api.post('/votes', { discussionId: id, value: next ?? 0 })
-      const res = await api.get(`/discussions/${id}`)
-      const updated = normalise(res)
-      setDiscussion(updated)
-      setVoteCount(updated._count?.votes ?? 0)
-      setVoteState(updated.userVote ?? null)
-      setIsBookmarked(!!updated.isBookmarked)
+      const res = await api.put(`/discussions/${id}/vote`, { value: next })
+      const result = normalise(res)
+      if (result) {
+        if (Number.isFinite(result.score)) setVoteCount(result.score)
+        setVoteState(normaliseVote(result.value))
+      }
     } catch (err) {
-      setVoteState(voteState)
-      setVoteCount(c => c - delta)
+      setVoteState(normaliseVote(previous))
+      setVoteCount((c) => c - delta)
       if (err.response?.status === 401) {
         showToast('error', 'Kamu harus login untuk memberi vote.')
       } else {
@@ -128,51 +143,39 @@ export function useDiscussion(id) {
     }
   }, [id, voteState, votePending, showToast])
 
+  /* ── vote komentar (PUT /comments/{id}/vote) ─────────────────────────── */
   const handleCommentVote = useCallback(async (commentId, value) => {
     if (votingCommentId) return
-    const currentVote = commentVotes[commentId] || null
-    const next = currentVote === value ? null : value
-    const delta = (next === null ? 0 : next) - (currentVote === null ? 0 : currentVote)
+    const currentVote = commentVotes[commentId] ?? 0
+    const next = currentVote === value ? 0 : value
+    const delta = next - currentVote
 
-    setCommentVotes(prev => ({ ...prev, [commentId]: next }))
-    setComments(prev => prev.map(c => {
-      if (c.id === commentId) {
-        return { ...c, _count: { votes: (c._count?.votes ?? 0) + delta } }
-      }
-      if (c.replies) {
-        return {
-          ...c,
-          replies: c.replies.map(r =>
-            r.id === commentId ? { ...r, _count: { votes: (r._count?.votes ?? 0) + delta } } : r
-          )
-        }
-      }
-      return c
-    }))
+    setCommentVotes((prev) => ({ ...prev, [commentId]: normaliseVote(next) }))
+    setComments((prev) => updateCommentInTree(prev, commentId, (c) => ({
+      ...c,
+      userVote: normaliseVote(next),
+      _count: { votes: (c._count?.votes ?? 0) + delta },
+    })))
     setVotingCommentId(commentId)
 
     try {
-      await api.post('/votes', { commentId, value: next ?? 0 })
-      const res = await api.get(`/discussions/${id}`)
-      const d = normalise(res)
-      setComments(d.comments ?? [])
-      setCommentVotes(extractCommentVotes(d.comments ?? []))
+      const res = await api.put(`/comments/${commentId}/vote`, { value: next })
+      const result = normalise(res)
+      if (result) {
+        setComments((prev) => updateCommentInTree(prev, commentId, (c) => ({
+          ...c,
+          userVote: normaliseVote(result.value),
+          _count: { votes: Number.isFinite(result.score) ? result.score : c._count?.votes ?? 0 },
+        })))
+        setCommentVotes((prev) => ({ ...prev, [commentId]: normaliseVote(result.value) }))
+      }
     } catch (err) {
-      setCommentVotes(prev => ({ ...prev, [commentId]: currentVote }))
-      setComments(prev => prev.map(c => {
-        if (c.id === commentId) {
-          return { ...c, _count: { votes: (c._count?.votes ?? 0) - delta } }
-        }
-        if (c.replies) {
-          return {
-            ...c,
-            replies: c.replies.map(r =>
-              r.id === commentId ? { ...r, _count: { votes: (r._count?.votes ?? 0) - delta } } : r
-            )
-          }
-        }
-        return c
-      }))
+      setCommentVotes((prev) => ({ ...prev, [commentId]: normaliseVote(currentVote) }))
+      setComments((prev) => updateCommentInTree(prev, commentId, (c) => ({
+        ...c,
+        userVote: normaliseVote(currentVote),
+        _count: { votes: (c._count?.votes ?? 0) - delta },
+      })))
       if (err.response?.status === 401) {
         showToast('error', 'Kamu harus login untuk memberi vote.')
       } else {
@@ -181,8 +184,9 @@ export function useDiscussion(id) {
     } finally {
       setVotingCommentId(null)
     }
-  }, [commentVotes, votingCommentId, id, showToast])
+  }, [commentVotes, votingCommentId, showToast])
 
+  /* ── kirim komentar (POST /discussions/{id}/comments) ────────────────── */
   const handleComment = useCallback(async (e) => {
     e.preventDefault()
     const text = newComment.trim()
@@ -196,20 +200,30 @@ export function useDiscussion(id) {
       content: text,
       createdAt: new Date().toISOString(),
       user: discussion?.user ?? null,
+      _count: { votes: 0 },
+      userVote: null,
+      replies: [],
       _optimistic: true,
     }
-    setComments(prev => [...prev, optimisticComment])
+    setComments((prev) => [...prev, optimisticComment])
     setNewComment('')
 
     try {
-      await api.post(`/discussions/${id}/comments`, { content: text })
-      const res = await api.get(`/discussions/${id}`)
-      const latest = normalise(res)
-      setDiscussion(latest)
-      setComments(latest.comments ?? [])
+      const res = await api.post(`/discussions/${id}/comments`, { content: text })
+      const created = adaptComment(normalise(res))
+      setComments((prev) => {
+        const withoutTemp = prev.filter((c) => c.id !== tempId)
+        return created ? [...withoutTemp, created] : withoutTemp
+      })
+      if (created) {
+        setCommentVotes((prev) => ({ ...prev, [created.id]: null }))
+      }
+      setDiscussion((prev) => prev
+        ? { ...prev, _count: { ...prev._count, comments: (prev._count?.comments ?? 0) + 1 } }
+        : prev)
       showToast('success', 'Komentar berhasil dikirim.')
     } catch (err) {
-      setComments(prev => prev.filter(c => c.id !== tempId))
+      setComments((prev) => prev.filter((c) => c.id !== tempId))
       const msg = err.response?.data?.message ?? 'Gagal mengirim komentar.'
       setSubmitError(msg)
       showToast('error', msg)
@@ -219,46 +233,50 @@ export function useDiscussion(id) {
     }
   }, [id, newComment, discussion, showToast])
 
+  /* ── balas komentar (POST /discussions/{id}/comments + parent_id) ────── */
   const handleReply = useCallback(async (e) => {
     e.preventDefault()
-    if (!replyTarget || !replyContent.trim()) return
+    const parentId = replyTarget?.commentId
+    if (!parentId || !replyContent.trim()) return
     setReplySubmitting(true)
 
+    const text = replyContent.trim()
     const tempId = `temp-reply-${Date.now()}`
     const optimisticReply = {
       id: tempId,
-      content: replyContent.trim(),
+      content: text,
       createdAt: new Date().toISOString(),
       user: discussion?.user ?? null,
+      _count: { votes: 0 },
+      userVote: null,
+      replies: [],
       _optimistic: true,
     }
-    setComments(prev => prev.map(c => {
-      if (c.id === replyTarget.commentId) {
-        return { ...c, replies: [...(c.replies || []), optimisticReply] }
-      }
-      return c
-    }))
+    setComments((prev) => appendReply(prev, parentId, optimisticReply))
     setReplyContent('')
     setReplyTarget(null)
 
     try {
-      await api.post(`/discussions/${id}/comments`, {
-        content: optimisticReply.content,
-        parentId: replyTarget.commentId,
+      const res = await api.post(`/discussions/${id}/comments`, {
+        content: text,
+        parent_id: parentId,
       })
-      const res = await api.get(`/discussions/${id}`)
-      const d = normalise(res)
-      setComments(d.comments ?? [])
+      const created = adaptComment(normalise(res))
+      setComments((prev) => {
+        const withoutTemp = removeCommentFromTree(prev, tempId)
+        return created ? appendReply(withoutTemp, parentId, created) : withoutTemp
+      })
+      if (created) {
+        setCommentVotes((prev) => ({ ...prev, [created.id]: null }))
+      }
+      setDiscussion((prev) => prev
+        ? { ...prev, _count: { ...prev._count, comments: (prev._count?.comments ?? 0) + 1 } }
+        : prev)
       showToast('success', 'Balasan terkirim.')
     } catch (err) {
-      setComments(prev => prev.map(c => {
-        if (c.id === replyTarget.commentId) {
-          return { ...c, replies: (c.replies || []).filter(r => r.id !== tempId) }
-        }
-        return c
-      }))
+      setComments((prev) => removeCommentFromTree(prev, tempId))
       showToast('error', err.response?.data?.message ?? 'Gagal mengirim balasan.')
-      setReplyContent(optimisticReply.content)
+      setReplyContent(text)
     } finally {
       setReplySubmitting(false)
     }
@@ -293,6 +311,8 @@ export function useDiscussion(id) {
   }, [discussion, handleCopyLink])
 
   // ── Bookmark toggle (optimistic) ───────────────────────────────────────────
+  // The Go gateway does not expose a bookmark endpoint yet; fail gracefully
+  // instead of leaving the button stuck in an active state.
   const handleToggleBookmark = useCallback(async () => {
     if (bookmarkPending || !id) return
     const next = !isBookmarked
@@ -309,7 +329,9 @@ export function useDiscussion(id) {
       }
     } catch (err) {
       setIsBookmarked(!next)
-      if (err.response?.status === 401) {
+      if (err.response?.status === 404 || err.response?.status === 405) {
+        showToast('error', 'Fitur bookmark belum tersedia di backend ini.')
+      } else if (err.response?.status === 401) {
         showToast('error', 'Kamu harus login untuk menyimpan bookmark.')
       } else {
         showToast('error', err.response?.data?.message ?? 'Gagal memperbarui bookmark.')
@@ -347,8 +369,8 @@ export function useDiscussion(id) {
         title: editTitle.trim(),
         content: editContent.trim(),
       })
-      const updated = normalise(res)
-      setDiscussion(prev => ({ ...prev, ...updated }))
+      const updated = adaptDiscussion(normalise(res))
+      setDiscussion((prev) => (updated ? { ...prev, ...updated } : prev))
       setIsEditing(false)
       showToast('success', 'Diskusi berhasil diperbarui.')
     } catch (err) {
@@ -379,14 +401,11 @@ export function useDiscussion(id) {
   const handleUpdateComment = useCallback(async (commentId, content) => {
     if (!content.trim()) return { ok: false, message: 'Komentar tidak boleh kosong.' }
     try {
-      await api.patch(`/comments/${commentId}`, { content: content.trim() })
-      setComments(prev => prev.map(c => {
-        if (c.id === commentId) return { ...c, content: content.trim() }
-        if (c.replies) {
-          return { ...c, replies: c.replies.map(r => r.id === commentId ? { ...r, content: content.trim() } : r) }
-        }
-        return c
-      }))
+      const res = await api.patch(`/comments/${commentId}`, { content: content.trim() })
+      const updated = adaptComment(normalise(res))
+      setComments((prev) => updateCommentInTree(prev, commentId, (c) =>
+        updated ? { ...c, content: updated.content, updatedAt: updated.updatedAt } : { ...c, content: content.trim() }
+      ))
       showToast('success', 'Komentar diperbarui.')
       return { ok: true }
     } catch (err) {
@@ -399,14 +418,13 @@ export function useDiscussion(id) {
   // ── Delete komentar (hanya pemilik / staff) ─────────────────────────────────
   const handleDeleteComment = useCallback(async (commentId) => {
     const prevComments = comments
-    setComments(prev => prev
-      .filter(c => c.id !== commentId)
-      .map(c => c.replies ? { ...c, replies: c.replies.filter(r => r.id !== commentId) } : c)
-    )
+    setComments((prev) => removeCommentFromTree(prev, commentId))
     try {
       await api.delete(`/comments/${commentId}`)
       showToast('success', 'Komentar dihapus.')
-      setDiscussion(prev => prev ? { ...prev, _count: { ...prev._count, comments: Math.max(0, (prev._count?.comments ?? 1) - 1) } } : prev)
+      setDiscussion((prev) => prev
+        ? { ...prev, _count: { ...prev._count, comments: Math.max(0, (prev._count?.comments ?? 1) - 1) } }
+        : prev)
     } catch (err) {
       setComments(prevComments)
       showToast('error', err.response?.data?.message ?? 'Gagal menghapus komentar.')
@@ -458,6 +476,3 @@ export function useDiscussion(id) {
     handleShare,
   }
 }
-
-
-

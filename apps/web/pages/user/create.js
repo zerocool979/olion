@@ -78,17 +78,19 @@ export default function CreateDiscussion() {
     setError('')
     if (!title.trim()) return setError('Judul wajib diisi.')
     if (!content.trim()) return setError('Konten wajib diisi.')
+    // The Go gateway requires a valid category_id, mode and discipline on
+    // every create (the legacy API defaulted them). Validate here so the user
+    // gets a clear message instead of a 422 from the server.
+    if (!categoryId) return setError('Kategori wajib dipilih.')
 
     setSubmitting(true)
     try {
-      const tagArray = tags.split(',').map(t => t.trim()).filter(Boolean)
       const r = await api.post('/discussions', {
-        title:    title.trim(),
-        content:  content.trim(),
-        categoryId: categoryId || undefined,
+        category_id: categoryId,
+        title:       title.trim(),
+        content:     content.trim(),
         mode,
         discipline,
-        tags:     tagArray,
       })
       const id = r.data?.data?.id ?? r.data?.id
       router.push(id ? `/user/discussions/${id}` : '/user/discussions')

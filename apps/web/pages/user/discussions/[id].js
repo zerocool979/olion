@@ -13,6 +13,7 @@ import { useContext, useState, useEffect } from 'react'
 import { AuthContext } from '../../../context/AuthContext'
 import { useDiscussion } from '../../../hooks/useDiscussion'
 import api from '../../../lib/api'
+import { adaptDiscussionList } from '../../../lib/olionApi'
 import {
   DiscussionSkeleton,
   DiscussionHeader,
@@ -197,12 +198,16 @@ export default function DiscussionDetail() {
   useEffect(() => {
     if (!discussion) return
     setRelatedLoading(true)
-    const catId = discussion.category?.id ?? discussion.categoryId
-    const param = catId ? `categoryId=${catId}` : `sort=votes`
-    api.get(`/discussions?${param}&limit=5`)
+    // The gateway accepts `category` (slug) and `sort=recent|top`; the legacy
+    // `categoryId`/`sort=votes` params are rejected with a 422.
+    const slug = discussion.category?.slug
+    const query = slug
+      ? `category=${encodeURIComponent(slug)}&sort=top&limit=5`
+      : 'sort=top&limit=5'
+    api.get(`/discussions?${query}`)
       .then(r => {
-        const d = r.data?.data ?? r.data ?? []
-        setRelated(Array.isArray(d) ? d.filter(x => x.id !== discussion.id).slice(0, 4) : [])
+        const list = adaptDiscussionList(r.data)
+        setRelated(list.filter(x => x.id !== discussion.id).slice(0, 4))
       })
       .catch(() => setRelated([]))
       .finally(() => setRelatedLoading(false))

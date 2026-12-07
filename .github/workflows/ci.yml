@@ -209,7 +209,7 @@ jobs:
         run: docker compose -f docker-compose.yml config --quiet
 
   web-e2e:
-    name: web E2E (login -> admin analytics)
+    name: web E2E (auth, analytics, discussions)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -227,6 +227,8 @@ jobs:
       NEXT_PUBLIC_API_URL: http://localhost:8080/api/v1
       E2E_ADMIN_EMAIL: e2e-admin@example.com
       E2E_ADMIN_PASSWORD: Password123!
+      E2E_USER_EMAIL: e2e-user@example.com
+      E2E_USER_PASSWORD: Password123!
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -272,6 +274,17 @@ jobs:
           docker compose exec -T postgres psql -U olion_admin -d olion_ops \
             -v ON_ERROR_STOP=1 \
             -c "UPDATE auth.users SET role='ADMIN', email_verified_at=now() WHERE email='$E2E_ADMIN_EMAIL';"
+
+      - name: Create a verified regular user
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsS -X POST http://localhost:8080/api/v1/auth/register \
+            -H 'Content-Type: application/json' \
+            -d "{\"email\":\"$E2E_USER_EMAIL\",\"password\":\"$E2E_USER_PASSWORD\"}"
+          docker compose exec -T postgres psql -U olion_admin -d olion_ops \
+            -v ON_ERROR_STOP=1 \
+            -c "UPDATE auth.users SET email_verified_at=now() WHERE email='$E2E_USER_EMAIL';"
 
       - name: Install Playwright Chromium
         working-directory: apps/web

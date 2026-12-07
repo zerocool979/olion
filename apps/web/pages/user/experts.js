@@ -37,7 +37,7 @@ export default function Experts() {
       .catch(() => setExperts([]))
       .finally(() => setLoading(false))
 
-    api.get('/discussions?role=expert&sort=votes&limit=15')
+    api.get('/discussions?sort=top&limit=15')
       .then(r => { const d = r.data?.data ?? r.data ?? []; setExpertPosts(Array.isArray(d) ? d : []) })
       .catch(() => setExpertPosts([]))
       .finally(() => setPostLoading(false))
@@ -59,7 +59,7 @@ export default function Experts() {
   }, [followingMap])
 
   const handleVote = useCallback(async (post, liked) => {
-    try { await api.post('/votes', { discussionId: post.id, value: liked ? 1 : 0 }) } catch {}
+    try { await api.put(`/discussions/${post.id}/vote`, { value: liked ? 1 : 0 }) } catch {}
   }, [])
 
   const filtered = experts.filter(e => {
