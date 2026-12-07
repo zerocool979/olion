@@ -229,6 +229,9 @@ jobs:
       E2E_ADMIN_PASSWORD: Password123!
       E2E_USER_EMAIL: e2e-user@example.com
       E2E_USER_PASSWORD: Password123!
+      # Browser flows share one IP and legitimately log in several times.
+      RATE_AUTH_LIMIT: "1000"
+      RATE_EMAIL_LIMIT: "100"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
