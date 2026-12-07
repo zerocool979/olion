@@ -1,0 +1,124 @@
+﻿name: olion-data-platform
+
+services:
+  redpanda:
+    image: redpandadata/redpanda:v24.2.10
+    command:
+      - redpanda
+      - start
+      - --kafka-addr
+      - internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr
+      - internal://redpanda:9092,external://localhost:19092
+      - --pandaproxy-addr
+      - internal://0.0.0.0:8082,external://0.0.0.0:18082
+      - --advertise-pandaproxy-addr
+      - internal://redpanda:8082,external://localhost:18082
+      - --mode
+      - dev-container
+      - --smp
+      - "1"
+      - --default-log-level
+      - warn
+    ports:
+      - "19092:19092"
+      - "18082:18082"
+    volumes:
+      - redpanda_data:/var/lib/redpanda/data
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health --brokers 127.0.0.1:9092 | grep -E 'Healthy|healthy' || rpk cluster info --brokers 127.0.0.1:9092 >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+
+  kafka-init:
+    image: redpandadata/redpanda:v24.2.10
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -e
+        rpk topic create olion.domain.events.v1 --brokers redpanda:9092 -p 3 -r 1 -c cleanup.policy=delete -c retention.ms=604800000 || true
+        rpk topic create olion.system.logs.v1 --brokers redpanda:9092 -p 3 -r 1 -c cleanup.policy=delete -c retention.ms=259200000 || true
+        rpk topic list --brokers redpanda:9092
+        echo "TOPICS_READY"
+    restart: "no"
+
+  minio:
+    image: bitnamilegacy/minio:latest
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+      MINIO_DEFAULT_BUCKETS: lake
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/bitnami/minio/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:9000/minio/health/live || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+
+
+  airflow:
+    image: apache/airflow:2.9.3-python3.11
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      minio:
+        condition: service_healthy
+    environment:
+      AIRFLOW__CORE__EXECUTOR: SequentialExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: sqlite:////opt/airflow/airflow.db
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "true"
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+      AIRFLOW__WEBSERVER__RBAC: "true"
+      AIRFLOW__API__AUTH_BACKENDS: airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session
+      _AIRFLOW_WWW_USER_USERNAME: airflow
+      _AIRFLOW_WWW_USER_PASSWORD: airflow
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      KAFKA_TOPIC: olion.domain.events.v1
+      KAFKA_CONSUMER_GROUP: olion-lakehouse-bronze
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+      MINIO_SECURE: "false"
+      MINIO_BUCKET: lake
+      PIPELINE_DATE: "2026-12-05"
+      LOCAL_DATA_DIR: /opt/airflow/lake-data
+      PIP_ADDITIONAL_REQUIREMENTS: "duckdb==1.1.3 polars==1.14.0 pyarrow==17.0.0 pandas==2.2.3 kafka-python==2.0.2 minio==7.2.10 matplotlib==3.9.2"
+    volumes:
+      - ./dags:/opt/airflow/dags
+      - ./src:/opt/airflow/src
+      - ./scripts:/opt/airflow/scripts
+      - ./output:/opt/airflow/output
+      - ./airflow/logs:/opt/airflow/logs
+      - airflow_data:/opt/airflow
+      - lake_data:/opt/airflow/lake-data
+    ports:
+      - "8080:8080"
+    command: >
+      bash -c "airflow db migrate &&
+      airflow users create --username airflow --password airflow --firstname Data --lastname Engineer --role Admin --email de@olion.local || true &&
+      (airflow scheduler & ) &&
+      exec airflow webserver"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8080/health || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 30
+      start_period: 60s
+
+volumes:
+  redpanda_data:
+  minio_data:
+  airflow_data:
+  lake_data:
+

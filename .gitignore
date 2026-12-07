@@ -88,3 +88,10 @@ backend/uploads
 # Python bytecode
 __pycache__/
 *.py[cod]
+data-platform/.env
+data-platform/.lake/
+data-platform/airflow/logs/
+data-platform/airflow/__pycache__/
+data-platform/src/__pycache__/
+data-platform/dags/__pycache__/
+data-platform/output/*.tmp
