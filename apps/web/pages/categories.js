@@ -14,7 +14,11 @@ export default function Categories() {
     const fetchCategories = async () => {
       try {
         const res = await api.get('/categories');
-        setCategories(res.data.data ?? []);
+        // The axios interceptor unwraps the {data, meta} envelope, so
+        // `res.data` is normally already the array. Fall back to the nested
+        // shape for safety instead of assuming one form.
+        const payload = res.data?.data ?? res.data;
+        setCategories(Array.isArray(payload) ? payload : []);
       } catch (err) {
         console.error('[categories]', err);
         setError('Gagal memuat kategori. Coba muat ulang halaman.');

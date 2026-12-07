@@ -490,3 +490,55 @@ Rantai: **Discussion Service → Outbox → Kafka/Publisher → Java Processor �
 | Go fault matrix NOT RUN | PASS (15/15, termasuk DB down/interrupted/concurrent) |
 | Browser E2E otomatis PARTIAL | PASS lokal 1/1; job CI `web-e2e` ditambahkan tetapi belum dijalankan di GitHub |
 | DLQ/retry DB-down PARTIAL | PASS setelah perbaikan `nack`; bukti IDs, lag, dan pipeline_errors tercatat di atas |
+
+---
+
+## Pembaruan — Integrasi frontend Go + perluasan browser E2E
+
+Sesi ini mengerjakan Person 3 (Frontend): menyambungkan UI ke kontrak gateway Go yang sebenarnya dan memperluas cakupan E2E di luar Admin Analytics.
+
+### Temuan utama
+
+- Frontend sebelumnya menargetkan API Node/Prisma lama. Banyak halaman memanggil endpoint yang tidak ada di gateway Go, dan komponen membaca bentuk data lama (`_count.votes`, `userVote`, `user.profile.username`, `d.comments`) sementara gateway mengirim DTO snake_case (`score`, `comment_count`, `my_vote`, `author.handle`, `created_at`).
+- `GET /discussions/{id}` tidak menyertakan komentar; komentar diambil dari endpoint terpisah. `GET /discussions/{id}/comments` juga **mengabaikan** `{id}` path dan mengembalikan feed global (baru→lama, maks 50), sehingga adapter memfilter `discussion_id` di klien.
+- `/categories` melakukan double-unwrap envelope sehingga grid kategori selalu kosong meski endpoint mengembalikan data.
+- `POST /discussions` memakai payload camelCase (`categoryId`, `tags`) dan tidak mewajibkan kategori, padahal gateway membutuhkan `category_id`, `mode`, dan `discipline` yang valid.
+- Halaman detail memakai `categoryId` + `sort=votes` untuk "diskusi terkait", keduanya ditolak gateway (harus `category` slug + `sort=top`).
+
+### Perubahan kode
+
+| File | Perubahan | Alasan |
+|---|---|---|
+| `apps/web/lib/olionApi.js` | Baru: adapter DTO Go → view-model lama (`adaptDiscussion`, `adaptComment`, `buildCommentTree`, `updateCommentInTree`, `appendReply`, `removeCommentFromTree`, `extractCommentVotes`, `normaliseVote`, `asList`) | Satu titik pemetaan; komponen tidak perlu ditulis ulang |
+| `apps/web/hooks/useDiscussion.js` | Muat diskusi + komentar terpisah lewat adapter; vote diskusi/komentar pindah ke `PUT /discussions/{id}/vote` dan `PUT /comments/{id}/vote`; komentar/balasan memakai `parent_id`; update lokal dari response (`score`, `value`) tanpa refetch; bookmark 404 ditangani | Endpoint lama `POST /votes` dan refetch detail tidak ada/ tidak membawa komentar di gateway |
+| `apps/web/pages/user/create.js` | Kirim `category_id`/`mode`/`discipline` (snake_case), hapus `tags`; validasi kategori wajib | Gateway menolak payload lama dengan 422 |
+| `apps/web/pages/categories.js` | Perbaiki unwrap envelope | Grid kategori sebelumnya selalu kosong |
+| `apps/web/pages/user/discussions/[id].js` | "Terkait" memakai `category=<slug>&sort=top` + adaptasi DTO | `categoryId`/`sort=votes` ditolak 422 |
+| `apps/web/pages/user/{index,profile,profile/[username],following,experts,discussions}.js` | Tombol like di feed/profil memakai `PUT /discussions/{id}/vote` bukan `POST /votes` | `POST /votes` tidak ada di gateway (404) |
+| `apps/web/pages/user/{experts,discussions}.js` | `sort=votes` → `sort=top`; buang `role=expert` dari query diskusi | Gateway hanya menerima `sort=recent|top` (lainnya 422) |
+| `apps/web/e2e/auth-flow.spec.js` | Baru: login salah + register → verify-email | Cakupan auth |
+| `apps/web/e2e/categories.spec.js` | Baru: `/categories` merender kategori seed dari gateway | Regresi double-unwrap |
+| `apps/web/e2e/discussion-flow.spec.js` | Baru: USER buat diskusi → detail (judul, penulis dari `author.handle`) → komentar → upvote, dengan assert round-trip response POST/PUT | Integrasi adapter end-to-end |
+| `apps/web/e2e/production-smoke.spec.js` | Baru: smoke landing/login/kategori, gated `E2E_TARGET=production` | Verifikasi deploy |
+| `apps/web/playwright.config.js` | `webServer` dimatikan saat `E2E_TARGET=production` | Smoke test memakai `E2E_BASE_URL`, bukan server lokal |
+| `.github/workflows/ci.yml` | Job `web-e2e` menambah akun USER terverifikasi (`E2E_USER_*`) dan ganti nama job | `discussion-flow` butuh akun non-admin |
+| `apps/web/README.md` | Ditulis ulang: stack Next 15, gateway `:8080`, auth in-memory + refresh cookie, adapter, env E2E, spec, smoke produksi, gap backend | Dokumentasi lama menyebut Next 14/port 4000/localStorage |
+
+### Verifikasi yang dijalankan
+
+| Pemeriksaan | Status | Bukti |
+|---|---|---|
+| `npm ci` di `apps/web` | PASS | 93 paket terpasang |
+| `NEXT_PUBLIC_API_URL=http://localhost:8080/api/v1 npm run build` | PASS | Next 15 build sukses, seluruh route ter-compile |
+| Unit harness adapter (Node `data:` import) | PASS | Semua assertion lolos: mapping diskusi/komentar, tree, vote, reply, prune, orphan, `asList` |
+| `npx playwright test --list` | PASS | 6 test di 5 file terdeteksi |
+| Harness browser route-mock (`/tmp/opencode/mock_e2e.mjs`) | BLOCKED | Chromium headless gagal launch: library sistem `libnspr4` tidak ada; `playwright install-deps` butuh sudo (tidak tersedia) |
+| E2E penuh terhadap stack Compose | NOT RUN | Docker daemon di host ini menolak akses tanpa password (`permission denied` / `sudo` butuh password) |
+| CI GitHub Actions | NOT RUN | Perubahan belum di-push; job belum dieksekusi |
+
+### Batasan
+
+- Komentar untuk diskusi lama bisa kosong sampai backend menambahkan filter `discussion_id` pada `GET /discussions/{id}/comments`.
+- Endpoint lama yang belum ada di gateway: `POST /votes` (sudah diganti `PUT /discussions/{id}/vote` di frontend), `GET /search`, `GET /votes?userId`, `GET /users`, `GET /users/{id}`, `GET /users/by-username`, `POST/DELETE /users/{id}/follow`, `/notifications`, `/bookmarks`, `/leaderboard`, `/admin/*`. Halaman pencarian, profil-by-username, dan "Mengikuti" belum berfungsi penuh.
+- `GET /discussions` hanya mendukung `q`, `category` (slug), `sort` (`recent`/`top`), `pseudonym_id`, `visibility`, `limit`, `cursor`; parameter lama `userId`, `feed=following`, `subcategory`, `role`, dan `page` diabaikan sehingga daftar per-profil/per-following menampilkan subset/global sampai backend menambahkan filter.
+- E2E membutuhkan `docker compose up -d` + akun terverifikasi; di lingkungan ini tidak dapat dijalankan karena Docker tidak dapat diakses tanpa kredensial sudo.
