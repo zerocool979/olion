@@ -10,8 +10,10 @@ CMD="${1:-up}"
 
 if [ "$CMD" = "up" ]; then
   psql "$ANALYTICS_ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 -f "$DIR/migrations/000001_init.up.sql"
+  psql "$ANALYTICS_ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 -f "$DIR/migrations/000002_audit_trail.up.sql"
   echo "analytics up ok"
 elif [ "$CMD" = "down" ]; then
+  psql "$ANALYTICS_ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 -f "$DIR/migrations/000002_audit_trail.down.sql"
   psql "$ANALYTICS_ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 -f "$DIR/migrations/000001_init.down.sql"
   echo "analytics down ok"
 else

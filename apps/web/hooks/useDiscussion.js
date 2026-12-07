@@ -6,6 +6,42 @@ function normalise(res) {
   return res?.data?.data ?? res?.data ?? null
 }
 
+// The Go API returns snake_case DTOs (score, my_vote, author.handle). These
+// helpers map them to the camelCase shape the presentation components use so
+// the web app and the documented backend contract stay aligned.
+function mapComment(c) {
+  return {
+    ...c,
+    content: c.content,
+    createdAt: c.created_at ?? c.createdAt,
+    userVote: c.my_vote ?? c.userVote ?? null,
+    _count: { votes: c.score ?? c._count?.votes ?? 0 },
+    user: { profile: { username: c.author?.handle ?? 'Anonim' } },
+    replies: [],
+  }
+}
+
+function mapDiscussion(d) {
+  if (!d) return d
+  return {
+    ...d,
+    createdAt: d.created_at ?? d.createdAt,
+    updatedAt: d.updated_at ?? d.updatedAt,
+    userVote: d.my_vote ?? d.userVote ?? null,
+    _count: {
+      votes: d.score ?? d._count?.votes ?? 0,
+      comments: d.comment_count ?? d._count?.comments ?? 0,
+    },
+    user: { profile: { username: d.author?.handle ?? 'Anonim' } },
+  }
+}
+
+async function fetchComments(id) {
+  const res = await api.get(`/discussions/${id}/comments`)
+  const list = normalise(res)
+  return Array.isArray(list) ? list.map(mapComment) : []
+}
+
 // Menyusun peta { commentId: userVote } secara rekursif dari komentar + balasan
 function extractCommentVotes(comments = []) {
   const map = {}
@@ -69,19 +105,25 @@ export function useDiscussion(id) {
     setError('')
 
     api.get(`/discussions/${id}`)
-      .then(res => {
+      .then(async res => {
         if (!alive) return
-        const d = normalise(res)
+        const d = mapDiscussion(normalise(res))
         if (!d) {
           setError('Diskusi tidak ditemukan.')
           return
         }
         setDiscussion(d)
-        setComments(d.comments ?? [])
         setVoteCount(d._count?.votes ?? 0)
         setVoteState(d.userVote ?? null)
         setIsBookmarked(!!d.isBookmarked)
-        setCommentVotes(extractCommentVotes(d.comments ?? []))
+        try {
+          const list = await fetchComments(id)
+          if (!alive) return
+          setComments(list)
+          setCommentVotes(extractCommentVotes(list))
+        } catch {
+          if (alive) setComments([])
+        }
       })
       .catch((err) => {
         if (!alive) return
@@ -108,9 +150,9 @@ export function useDiscussion(id) {
     setVotePending(true)
 
     try {
-      await api.post('/votes', { discussionId: id, value: next ?? 0 })
+      await api.put(`/discussions/${id}/vote`, { value: next ?? 0 })
       const res = await api.get(`/discussions/${id}`)
-      const updated = normalise(res)
+      const updated = mapDiscussion(normalise(res))
       setDiscussion(updated)
       setVoteCount(updated._count?.votes ?? 0)
       setVoteState(updated.userVote ?? null)
@@ -152,11 +194,13 @@ export function useDiscussion(id) {
     setVotingCommentId(commentId)
 
     try {
-      await api.post('/votes', { commentId, value: next ?? 0 })
+      await api.put(`/comments/${commentId}/vote`, { value: next ?? 0 })
       const res = await api.get(`/discussions/${id}`)
-      const d = normalise(res)
-      setComments(d.comments ?? [])
-      setCommentVotes(extractCommentVotes(d.comments ?? []))
+      const d = mapDiscussion(normalise(res))
+      setDiscussion(d)
+      const list = await fetchComments(id)
+      setComments(list)
+      setCommentVotes(extractCommentVotes(list))
     } catch (err) {
       setCommentVotes(prev => ({ ...prev, [commentId]: currentVote }))
       setComments(prev => prev.map(c => {
@@ -204,9 +248,11 @@ export function useDiscussion(id) {
     try {
       await api.post(`/discussions/${id}/comments`, { content: text })
       const res = await api.get(`/discussions/${id}`)
-      const latest = normalise(res)
+      const latest = mapDiscussion(normalise(res))
       setDiscussion(latest)
-      setComments(latest.comments ?? [])
+      const list = await fetchComments(id)
+      setComments(list)
+      setCommentVotes(extractCommentVotes(list))
       showToast('success', 'Komentar berhasil dikirim.')
     } catch (err) {
       setComments(prev => prev.filter(c => c.id !== tempId))
@@ -244,11 +290,14 @@ export function useDiscussion(id) {
     try {
       await api.post(`/discussions/${id}/comments`, {
         content: optimisticReply.content,
-        parentId: replyTarget.commentId,
+        parent_id: replyTarget.commentId,
       })
       const res = await api.get(`/discussions/${id}`)
-      const d = normalise(res)
-      setComments(d.comments ?? [])
+      const d = mapDiscussion(normalise(res))
+      setDiscussion(d)
+      const list = await fetchComments(id)
+      setComments(list)
+      setCommentVotes(extractCommentVotes(list))
       showToast('success', 'Balasan terkirim.')
     } catch (err) {
       setComments(prev => prev.map(c => {

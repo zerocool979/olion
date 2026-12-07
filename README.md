@@ -75,6 +75,8 @@ korelasi: `X-Request-Id`, `X-Trace-Id`, `Traceparent`.
 - [Penilaian migrasi](docs/migration-assessment.md)
 - [Deployment](docs/deployment.md)
 - [Laporan pengujian](docs/testing-report.md)
+- [UTS Sistem Terdistribusi — OLION 3 node](docs/uts-st/README_UTS_ST.md)
+  (audit trail append-only, traceability, topologi 3 node, skenario ketahanan)
 
 ## Pengujian
 

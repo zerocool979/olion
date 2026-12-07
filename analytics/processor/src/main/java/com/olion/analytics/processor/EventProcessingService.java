@@ -3,6 +3,7 @@ package com.olion.analytics.processor;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -32,6 +33,8 @@ public class EventProcessingService {
         EventEnvelope envelope = null;
         try {
             envelope = EventEnvelope.parse(rawJson, mapper);
+            // Envelope adalah sumber trace_id yang otoritatif untuk jalur event.
+            TraceContext.putTraceId(envelope.traceId());
         } catch (Exception e) {
             repo.insertPipelineError(Instant.now(), "PARSE", null, null, sourceTopic, partition, offset, null, "PARSE_ERROR", e.getMessage(), null);
             return ProcessResult.fail("PARSE", "PARSE_ERROR", e.getMessage(), null);
@@ -47,15 +50,42 @@ public class EventProcessingService {
         try {
             boolean inserted = repo.insertRawEvent(envelope);
             if (!inserted) {
-                log.debug("duplicate event ignored event_id={}", envelope.eventId());
+                log.debug("duplicate event ignored event_id={} event_type={}", envelope.eventId(), envelope.eventType());
                 return ProcessResult.ok(envelope, true);
             }
             repo.insertProcessedEvent(envelope);
             repo.applyDailyMetrics(envelope);
+            recordAudit(envelope, sourceTopic);
+            log.debug("event stored event_id={} event_type={}", envelope.eventId(), envelope.eventType());
             return ProcessResult.ok(envelope, false);
         } catch (Exception e) {
             // transaction will roll back; caller records pipeline error outside tx
             throw new RuntimeException("LOAD_ERROR: " + e.getMessage(), e);
+        }
+    }
+
+    private void recordAudit(EventEnvelope envelope, String sourceTopic) {
+        if (!AuditTrailMapper.isAudited(envelope.eventType())) {
+            return;
+        }
+        String action = AuditTrailMapper.action(envelope.eventType());
+        int rows = repo.insertAuditTrail(
+                AuditTrailMapper.auditId(envelope),
+                envelope.occurredAt(),
+                envelope.actorRef(),
+                envelope.producer(),
+                AuditTrailMapper.sourceOrigin(sourceTopic),
+                action,
+                envelope.aggregateType(),
+                envelope.aggregateId(),
+                AuditTrailMapper.beforeState(envelope),
+                AuditTrailMapper.afterState(envelope),
+                "SUCCESS",
+                envelope.traceId(),
+                MDC.get("request_id")
+        );
+        if (rows == 0) {
+            log.debug("duplicate audit ignored audit_action={} event_id={}", action, envelope.eventId());
         }
     }
 

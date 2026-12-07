@@ -66,6 +66,9 @@ class EventProcessingServiceTest {
         verify(repo).insertRawEvent(any());
         verify(repo).insertProcessedEvent(any());
         verify(repo).applyDailyMetrics(any());
+        verify(repo).insertAuditTrail(any(), any(), any(), eq("discussion-service"),
+                eq("kafka://olion.domain.events.v1"), eq("DISCUSSION_CREATED"), eq("discussion"),
+                anyString(), isNull(), any(), eq("SUCCESS"), anyString(), isNull());
     }
 
     private ObjectNode validDiscussionCreated() {

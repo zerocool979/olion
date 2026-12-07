@@ -9,6 +9,7 @@ yarn.lock
 .env
 .env.*
 !.env.example
+!.env.node*.example
 .env.local
 .env.*.local
 
@@ -72,6 +73,7 @@ temp/
 *~
 .mail/
 **/.mail/
+.dlq-replayed.json
 
 # SQL sources under db/ are intentionally tracked; do not add *.sql here.
 

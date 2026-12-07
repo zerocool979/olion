@@ -55,7 +55,7 @@ func run() error {
 	publicRoot := http.NewServeMux()
 	publicRoot.Handle("GET /healthz", server.Liveness())
 	publicRoot.Handle("GET /readyz", server.Readiness(func(ctx context.Context) error { return pool.Ping(ctx) }))
-	publicRoot.Handle("/", server.PublicHandler(handler.Router(verifier)))
+	publicRoot.Handle("/", server.PublicHandler(logx.Middleware(logger, handler.Router(verifier))))
 
 	internalRoot := http.NewServeMux()
 	internalRoot.Handle("GET /healthz", server.Liveness())

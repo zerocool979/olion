@@ -247,13 +247,15 @@ func (s *kafkaSink) run(cfg Config) {
 		kgo.SeedBrokers(cfg.KafkaBrokers...),
 		kgo.ClientID(cfg.KafkaClientID),
 		kgo.DefaultProduceTopic(cfg.KafkaTopic),
-		kgo.RequiredAcks(kgo.LeaderAck()),
+		kgo.RequiredAcks(kgo.AllISRAcks()),
 		kgo.ProducerLinger(20*time.Millisecond),
 		kgo.MaxBufferedRecords(10000),
 		kgo.RecordRetries(2),
 	)
 	if err != nil {
-		// stdout remains the source of truth; Kafka is best-effort.
+		// stdout remains the source of truth; Kafka is best-effort. Write the
+		// reason to stderr once so a misconfiguration is not silent.
+		_, _ = os.Stderr.WriteString("logx: kafka sink disabled: " + err.Error() + "\n")
 		return
 	}
 	defer client.Close()

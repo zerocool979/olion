@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
 import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.kafka.support.Acknowledgment;
 import org.springframework.stereotype.Component;
@@ -27,6 +28,7 @@ public class LogIngestConsumer {
 
     @KafkaListener(topics = "${olion.kafka.log-topic}", groupId = "${spring.kafka.consumer.group-id}-logs")
     public void onLog(ConsumerRecord<String, String> record, Acknowledgment ack) {
+        TraceContext.apply(record);
         String raw = record.value();
         try {
             JsonNode root = mapper.readTree(raw);
@@ -39,12 +41,20 @@ public class LogIngestConsumer {
             String requestId = opt(root, "request_id");
             String message = root.path("message").asText("");
             JsonNode fields = root.has("fields") && root.get("fields").isObject() ? root.get("fields") : mapper.createObjectNode();
+            // Envelope log olion.system.logs.v1 membawa kedua nilai; jadikan
+            // sumber utama agar log processor sendiri dapat dikorelasikan.
+            TraceContext.putTraceId(traceId);
+            if (requestId != null) {
+                MDC.put("request_id", requestId);
+            }
             repo.insertApplicationLog(logId, loggedAt, level, service, environment, traceId, requestId, message, fields);
             ack.acknowledge();
         } catch (Exception e) {
             log.warn("log ingest failed offset={} err={}", record.offset(), e.toString());
             dlq.publishLogDlq(record.topic(), record.key(), raw, "PARSE", "LOG_INVALID", e.getMessage(), null);
             ack.acknowledge();
+        } finally {
+            TraceContext.clear();
         }
     }
 

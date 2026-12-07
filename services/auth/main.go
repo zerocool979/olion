@@ -64,7 +64,7 @@ func run() error {
 	root := http.NewServeMux()
 	root.Handle("GET /healthz", server.Liveness())
 	root.Handle("GET /readyz", server.Readiness(func(ctx context.Context) error { return pool.Ping(ctx) }))
-	root.Handle("/", server.PublicHandler(handler.Router(signer.Verifier())))
+	root.Handle("/", server.PublicHandler(logx.Middleware(logger, handler.Router(signer.Verifier()))))
 
 	logger.Info(ctx, "auth-service started", map[string]any{"addr": cfg.Addr})
 	runErr := server.Run(ctx, cfg.Addr, root)

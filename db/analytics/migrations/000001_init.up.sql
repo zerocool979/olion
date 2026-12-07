@@ -1,5 +1,39 @@
 -- Analytics PostgreSQL schema (D-10). Only analytics-processor writes; analytics-api reads.
+--
+-- Person 2 / UTS Sistem Terdistribusi:
+-- seluruh objek analytics berada di schema `analytics` agar nama tabel eksplisit
+-- (analytics.raw_events, analytics.application_logs, analytics.audit_trail).
+-- Migrasi ini idempoten: aman dijalankan ulang oleh `docker compose up`.
+BEGIN;
+
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
+
+CREATE SCHEMA IF NOT EXISTS analytics;
+
+-- Deployment lama menyimpan tabel di `public`. Pindahkan sekali tanpa
+-- menimpa data bila schema `analytics` belum memiliki tabel tersebut.
+DO $$
+DECLARE
+    relation TEXT;
+BEGIN
+    FOREACH relation IN ARRAY ARRAY[
+        'raw_events',
+        'processed_events',
+        'daily_activity_metrics',
+        'moderation_metrics',
+        'application_logs',
+        'pipeline_errors'
+    ]
+    LOOP
+        IF to_regclass('public.' || relation) IS NOT NULL
+           AND to_regclass('analytics.' || relation) IS NULL THEN
+            EXECUTE format('ALTER TABLE public.%I SET SCHEMA analytics', relation);
+        END IF;
+    END LOOP;
+END
+$$;
+
+SET LOCAL search_path = analytics, public;
 
 CREATE TABLE IF NOT EXISTS raw_events (
     event_id        UUID PRIMARY KEY,
@@ -102,3 +136,5 @@ CREATE TABLE IF NOT EXISTS pipeline_errors (
 CREATE INDEX IF NOT EXISTS idx_pipeline_errors_occurred_at ON pipeline_errors (occurred_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pipeline_errors_stage ON pipeline_errors (stage);
 CREATE INDEX IF NOT EXISTS idx_pipeline_errors_event_id ON pipeline_errors (event_id);
+
+COMMIT;

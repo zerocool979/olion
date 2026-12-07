@@ -356,6 +356,7 @@ services:
     command:
       - |
         psql -v ON_ERROR_STOP=1 -f /db/analytics/migrations/000001_init.up.sql
+        psql -v ON_ERROR_STOP=1 -f /db/analytics/migrations/000002_audit_trail.up.sql
         psql -v ON_ERROR_STOP=1           -v analytics_writer_password="$ANALYTICS_WRITER_DB_PASSWORD"           -v analytics_reader_password="$ANALYTICS_READER_DB_PASSWORD"           -f /db/analytics/roles/roles.sql
     networks: [olion]
     restart: "no"
@@ -375,6 +376,16 @@ services:
       KAFKA_LOG_TOPIC: ${KAFKA_LOG_TOPIC:-olion.system.logs.v1}
       KAFKA_LOG_DLQ_TOPIC: ${KAFKA_LOG_DLQ_TOPIC:-olion.system.logs.dlq.v1}
       ANALYTICS_CONSUMER_GROUP: ${ANALYTICS_CONSUMER_GROUP:-olion-analytics-processor}
+      ANALYTICS_HEALTH_PORT: ${ANALYTICS_HEALTH_PORT:-8086}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    expose:
+      - "8086"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8086/actuator/health | grep -q '\"status\":\"UP\"'"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
     depends_on:
       analytics-migrate:
         condition: service_completed_successfully
@@ -393,8 +404,15 @@ services:
       ANALYTICS_DB_USER: analytics_reader
       ANALYTICS_DB_PASSWORD: ${ANALYTICS_READER_DB_PASSWORD:?set ANALYTICS_READER_DB_PASSWORD in .env}
       ANALYTICS_HTTP_PORT: ${ANALYTICS_HTTP_PORT:-8084}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
     ports:
       - "${ANALYTICS_HTTP_PORT:-8084}:8084"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8084/healthz >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
     depends_on:
       analytics-migrate:
         condition: service_completed_successfully

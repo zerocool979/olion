@@ -26,6 +26,7 @@ public class DomainEventConsumer {
 
     @KafkaListener(topics = "${olion.kafka.domain-topic}", groupId = "${spring.kafka.consumer.group-id}")
     public void onMessage(ConsumerRecord<String, String> record, Acknowledgment ack) {
+        TraceContext.apply(record);
         String raw = record.value();
         try {
             EventProcessingService.ProcessResult result = service.process(raw, record.topic(), record.partition(), record.offset());
@@ -33,6 +34,11 @@ public class DomainEventConsumer {
                 dlq.publishDomainDlq(record.topic(), record.key(), raw, result.stage(), result.errorCode(), result.errorMessage(),
                         result.envelope() == null ? null : result.envelope().traceId());
                 log.warn("domain event sent to DLQ stage={} code={} offset={} partition={}", result.stage(), result.errorCode(), record.offset(), record.partition());
+            } else {
+                log.info("domain event processed event_id={} event_type={} duplicate={} offset={} partition={}",
+                        result.envelope() == null ? null : result.envelope().eventId(),
+                        result.envelope() == null ? null : result.envelope().eventType(),
+                        result.duplicate(), record.offset(), record.partition());
             }
             ack.acknowledge();
         } catch (Exception e) {
@@ -58,6 +64,8 @@ public class DomainEventConsumer {
             }
             dlq.publishDomainDlq(record.topic(), record.key(), raw, "LOAD", "LOAD_ERROR", e.getMessage(), null);
             ack.acknowledge();
+        } finally {
+            TraceContext.clear();
         }
     }
 }

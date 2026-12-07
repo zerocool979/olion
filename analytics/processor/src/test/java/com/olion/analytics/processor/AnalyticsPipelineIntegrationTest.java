@@ -25,6 +25,7 @@ import java.time.Instant;
 import java.util.*;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 
 @Testcontainers(disabledWithoutDocker = true)
@@ -104,6 +105,38 @@ class AnalyticsPipelineIntegrationTest {
                 level TEXT NOT NULL, service TEXT NOT NULL, environment TEXT NOT NULL DEFAULT 'development',
                 trace_id TEXT NULL, request_id TEXT NULL, message TEXT NOT NULL, fields JSONB NOT NULL DEFAULT '{}'::jsonb)
             """);
+        jdbc.execute("CREATE SCHEMA IF NOT EXISTS analytics");
+        jdbc.execute("""
+            CREATE TABLE IF NOT EXISTS analytics.audit_trail (
+                audit_id UUID PRIMARY KEY,
+                occurred_at TIMESTAMPTZ NOT NULL,
+                actor_ref TEXT NULL,
+                source_service TEXT NOT NULL,
+                source_ip_or_origin TEXT NOT NULL,
+                action TEXT NOT NULL,
+                target_type TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                before_state JSONB NULL,
+                after_state JSONB NULL,
+                result TEXT NOT NULL CHECK (result IN ('SUCCESS','FAILED','DENIED')),
+                trace_id TEXT NULL,
+                request_id TEXT NULL,
+                recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW())
+            """);
+        jdbc.execute("""
+            CREATE OR REPLACE FUNCTION analytics.reject_audit_trail_mutation()
+            RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                RAISE EXCEPTION 'analytics.audit_trail bersifat append-only: % tidak diizinkan', TG_OP
+                    USING ERRCODE = 'insufficient_privilege';
+            END;
+            $$""");
+        jdbc.execute("DROP TRIGGER IF EXISTS trg_audit_trail_no_update_delete ON analytics.audit_trail");
+        jdbc.execute("""
+            CREATE TRIGGER trg_audit_trail_no_update_delete
+            BEFORE UPDATE OR DELETE ON analytics.audit_trail
+            FOR EACH ROW EXECUTE FUNCTION analytics.reject_audit_trail_mutation()
+            """);
     }
 
     @Test
@@ -120,6 +153,19 @@ class AnalyticsPipelineIntegrationTest {
         Integer discussionsOnDate = jdbc.queryForObject("SELECT discussions_created FROM daily_activity_metrics WHERE metric_date=DATE '2026-12-02'", Integer.class);
         assertThat(discussionsOnDate).isNotNull();
         assertThat(discussionsOnDate).isGreaterThanOrEqualTo(1);
+
+        // Audit trail ditulis dalam transaksi yang sama dengan raw_events.
+        Map<String, Object> audit = jdbc.queryForMap("""
+            SELECT action, actor_ref, source_service, target_type, target_id, before_state, after_state, result, trace_id
+            FROM analytics.audit_trail WHERE action='DISCUSSION_CREATED' AND target_id=?
+            """, aggId);
+        assertThat(audit.get("action")).isEqualTo("DISCUSSION_CREATED");
+        assertThat(audit.get("source_service")).isEqualTo("discussion-service");
+        assertThat(audit.get("target_type")).isEqualTo("discussion");
+        assertThat(audit.get("before_state")).isNull();
+        assertThat(audit.get("after_state")).isNotNull();
+        assertThat(audit.get("result")).isEqualTo("SUCCESS");
+        assertThat(audit.get("trace_id")).isEqualTo("367d0a1ed4e9e7b42f5748fab88b802d");
     }
 
     @Test
@@ -173,6 +219,31 @@ class AnalyticsPipelineIntegrationTest {
                 assertThat(count("pipeline_errors")).isGreaterThan(before));
         String code = jdbc.queryForObject("SELECT error_code FROM pipeline_errors ORDER BY id DESC LIMIT 1", String.class);
         assertThat(code).isEqualTo("SCHEMA_INVALID");
+    }
+
+    @Test
+    @Order(5)
+    void auditTrailRejectsUpdateAndDeleteAtDatabaseLevel() {
+        UUID auditId = UUID.randomUUID();
+        jdbc.update("""
+            INSERT INTO analytics.audit_trail
+              (audit_id,occurred_at,actor_ref,source_service,source_ip_or_origin,action,target_type,target_id,
+               before_state,after_state,result,trace_id)
+            VALUES (?::uuid,NOW(),'act_ug4h2q5gztgedyqk6vqo7z6tpy','discussion-service','kafka://test',
+                    'DISCUSSION_DELETED','discussion','agg-1','{"v":1}'::jsonb,NULL,'SUCCESS','367d0a1ed4e9e7b42f5748fab88b802d')
+            """, auditId.toString());
+
+        assertThatThrownBy(() -> jdbc.update("UPDATE analytics.audit_trail SET result='FAILED' WHERE audit_id=?::uuid", auditId.toString()))
+                .isInstanceOf(org.springframework.dao.DataAccessException.class)
+                .hasStackTraceContaining("append-only");
+        assertThatThrownBy(() -> jdbc.update("DELETE FROM analytics.audit_trail WHERE audit_id=?::uuid", auditId.toString()))
+                .isInstanceOf(org.springframework.dao.DataAccessException.class)
+                .hasStackTraceContaining("append-only");
+
+        Integer stillThere = jdbc.queryForObject(
+                "SELECT COUNT(*) FROM analytics.audit_trail WHERE audit_id=?::uuid AND result='SUCCESS'",
+                Integer.class, auditId.toString());
+        assertThat(stillThere).isEqualTo(1);
     }
 
     private long count(String table) {

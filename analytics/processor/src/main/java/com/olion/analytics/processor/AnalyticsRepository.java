@@ -113,6 +113,28 @@ public class AnalyticsRepository {
             """, logId.toString(), Timestamp.from(loggedAt), level, service, environment, traceId, requestId, truncate(message, 2048), toJson(fields == null ? mapper.createObjectNode() : fields));
     }
 
+    /**
+     * Menulis audit trail. Tabel berada di schema {@code analytics} dan
+     * bersifat append-only; replay event yang sama tidak menambah baris karena
+     * audit_id deterministik dan ON CONFLICT DO NOTHING.
+     */
+    public int insertAuditTrail(UUID auditId, Instant occurredAt, String actorRef, String sourceService,
+                                String sourceIpOrOrigin, String action, String targetType, String targetId,
+                                JsonNode beforeState, JsonNode afterState, String result,
+                                String traceId, String requestId) {
+        return jdbc.update("""
+            INSERT INTO analytics.audit_trail
+              (audit_id,occurred_at,actor_ref,source_service,source_ip_or_origin,action,target_type,target_id,
+               before_state,after_state,result,trace_id,request_id)
+            VALUES (?::uuid,?,?,?,?,?,?,?,?::jsonb,?::jsonb,?,?,?)
+            ON CONFLICT (audit_id) DO NOTHING
+            """, auditId.toString(), Timestamp.from(occurredAt), actorRef, sourceService, sourceIpOrOrigin,
+                action, targetType, targetId,
+                beforeState == null ? null : toJson(beforeState),
+                afterState == null ? null : toJson(afterState),
+                result, traceId, requestId);
+    }
+
     private String toJson(JsonNode node) {
         try { return mapper.writeValueAsString(node); } catch (Exception e) { return "{}"; }
     }

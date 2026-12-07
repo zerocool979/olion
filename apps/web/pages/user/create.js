@@ -81,14 +81,12 @@ export default function CreateDiscussion() {
 
     setSubmitting(true)
     try {
-      const tagArray = tags.split(',').map(t => t.trim()).filter(Boolean)
       const r = await api.post('/discussions', {
         title:    title.trim(),
         content:  content.trim(),
-        categoryId: categoryId || undefined,
+        category_id: categoryId || undefined,
         mode,
         discipline,
-        tags:     tagArray,
       })
       const id = r.data?.data?.id ?? r.data?.id
       router.push(id ? `/user/discussions/${id}` : '/user/discussions')

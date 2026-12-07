@@ -7,9 +7,24 @@ spring:
     password: ${ANALYTICS_DB_PASSWORD:}
     hikari:
       maximum-pool-size: ${ANALYTICS_DB_MAX_POOL_SIZE:8}
+      minimum-idle: ${ANALYTICS_DB_MIN_IDLE:1}
+      # Timeout eksplisit: request gagal cepat, bukan menggantung tanpa batas.
+      connection-timeout: ${ANALYTICS_DB_CONNECTION_TIMEOUT_MS:5000}
+      validation-timeout: ${ANALYTICS_DB_VALIDATION_TIMEOUT_MS:3000}
+      idle-timeout: ${ANALYTICS_DB_IDLE_TIMEOUT_MS:60000}
+      max-lifetime: ${ANALYTICS_DB_MAX_LIFETIME_MS:600000}
+      keepalive-time: ${ANALYTICS_DB_KEEPALIVE_MS:30000}
+      # -1: aplikasi tetap start saat DB down agar /healthz melaporkan degraded.
+      initialization-fail-timeout: -1
       read-only: true
+  lifecycle:
+    timeout-per-shutdown-phase: 20s
 server:
   port: ${ANALYTICS_HTTP_PORT:8084}
+  shutdown: graceful
+  tomcat:
+    connection-timeout: ${ANALYTICS_HTTP_CONNECTION_TIMEOUT:5s}
+    keep-alive-timeout: ${ANALYTICS_HTTP_KEEPALIVE_TIMEOUT:20s}
 management:
   endpoints:
     web:
@@ -19,3 +34,4 @@ management:
     health:
       probes:
         enabled: true
+      show-details: never

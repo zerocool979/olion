@@ -1,0 +1,297 @@
+# OLION 3-node UTS — NODE 1 (Core API, Person 1).
+#
+# Menjalankan API Gateway, Auth, Discussion, Moderation, Outbox Publisher, dan
+# Operational PostgreSQL. Kafka dan Analytics DB berada di NODE 2.
+#
+# Satu perintah (nilai default adalah placeholder lokal, bukan rahasia asli):
+#   docker compose -f docker-compose.node1-core.yml up -d --build
+#
+# Untuk mengganti alamat NODE 2 / NODE 3:
+#   cp .env.node1.example .env
+#   docker compose --env-file .env -f docker-compose.node1-core.yml up -d --build
+#
+# Nama service dipertahankan sama dengan docker-compose.yml root agar image
+# dan Dockerfile Person 1 tidak berubah.
+
+name: olion-node1
+
+x-common-env: &common-env
+  APP_ENV: ${APP_ENV:-development}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  # Listener eksternal Redpanda di NODE 2. Ganti host dengan IP LAN/Tailscale.
+  KAFKA_BROKERS: ${NODE2_KAFKA_BROKERS:-host.docker.internal:19092}
+  KAFKA_TOPIC: ${KAFKA_TOPIC:-olion.domain.events.v1}
+  KAFKA_LOG_TOPIC: ${KAFKA_LOG_TOPIC:-olion.system.logs.v1}
+  JWT_ISSUER: ${JWT_ISSUER:-olion-auth}
+  JWT_AUDIENCE: ${JWT_AUDIENCE:-olion-api}
+
+x-host-gateway: &host-gateway
+  - "host.docker.internal:host-gateway"
+
+x-service-healthcheck: &service-healthcheck
+  test: ["CMD", "/usr/local/bin/healthcheck"]
+  interval: 10s
+  timeout: 5s
+  retries: 12
+  start_period: 20s
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-olion_ops}
+      POSTGRES_USER: ${POSTGRES_USER:-olion_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_node1_admin}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    restart: unless-stopped
+
+  db-bootstrap:
+    image: postgres:16-alpine
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      ADMIN_DATABASE_URL: postgres://${POSTGRES_USER:-olion_admin}:${POSTGRES_PASSWORD:-change_me_node1_admin}@postgres:5432/${POSTGRES_DB:-olion_ops}?sslmode=disable
+      AUTH_DB_PASSWORD: ${AUTH_DB_PASSWORD:-change_me_node1_auth}
+      DISCUSSION_DB_PASSWORD: ${DISCUSSION_DB_PASSWORD:-change_me_node1_discussion}
+      MODERATION_DB_PASSWORD: ${MODERATION_DB_PASSWORD:-change_me_node1_moderation}
+      OUTBOX_DB_PASSWORD: ${OUTBOX_DB_PASSWORD:-change_me_node1_outbox}
+    volumes:
+      - ../../db/operational/roles/roles.sql:/bootstrap/roles.sql:ro
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        psql "$$ADMIN_DATABASE_URL" \
+          -v auth_password="$$AUTH_DB_PASSWORD" \
+          -v discussion_password="$$DISCUSSION_DB_PASSWORD" \
+          -v moderation_password="$$MODERATION_DB_PASSWORD" \
+          -v outbox_password="$$OUTBOX_DB_PASSWORD" \
+          -f /bootstrap/roles.sql
+    restart: "no"
+
+  migrate-auth:
+    image: migrate/migrate:v4.18.3
+    depends_on:
+      db-bootstrap:
+        condition: service_completed_successfully
+    volumes:
+      - ../../db/operational/migrations:/migrations:ro
+    entrypoint: ["migrate"]
+    command:
+      - "-path"
+      - "/migrations/auth"
+      - "-database"
+      - "postgres://${POSTGRES_USER:-olion_admin}:${POSTGRES_PASSWORD:-change_me_node1_admin}@postgres:5432/${POSTGRES_DB:-olion_ops}?sslmode=disable&x-migrations-table=auth_schema_migrations"
+      - "up"
+    restart: "no"
+
+  migrate-discussion:
+    image: migrate/migrate:v4.18.3
+    depends_on:
+      migrate-auth:
+        condition: service_completed_successfully
+    volumes:
+      - ../../db/operational/migrations:/migrations:ro
+    entrypoint: ["migrate"]
+    command:
+      - "-path"
+      - "/migrations/discussion"
+      - "-database"
+      - "postgres://${POSTGRES_USER:-olion_admin}:${POSTGRES_PASSWORD:-change_me_node1_admin}@postgres:5432/${POSTGRES_DB:-olion_ops}?sslmode=disable&x-migrations-table=discussion_schema_migrations"
+      - "up"
+    restart: "no"
+
+  migrate-moderation:
+    image: migrate/migrate:v4.18.3
+    depends_on:
+      migrate-discussion:
+        condition: service_completed_successfully
+    volumes:
+      - ../../db/operational/migrations:/migrations:ro
+    entrypoint: ["migrate"]
+    command:
+      - "-path"
+      - "/migrations/moderation"
+      - "-database"
+      - "postgres://${POSTGRES_USER:-olion_admin}:${POSTGRES_PASSWORD:-change_me_node1_admin}@postgres:5432/${POSTGRES_DB:-olion_ops}?sslmode=disable&x-migrations-table=moderation_schema_migrations"
+      - "up"
+    restart: "no"
+
+  db-seed:
+    image: postgres:16-alpine
+    depends_on:
+      migrate-moderation:
+        condition: service_completed_successfully
+    environment:
+      ADMIN_DATABASE_URL: postgres://${POSTGRES_USER:-olion_admin}:${POSTGRES_PASSWORD:-change_me_node1_admin}@postgres:5432/${POSTGRES_DB:-olion_ops}?sslmode=disable
+    volumes:
+      - ../../db/operational/seed:/seed:ro
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        psql "$$ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 -f /seed/000001_categories.sql
+    restart: "no"
+
+  auth:
+    build:
+      context: ../..
+      dockerfile: services/auth/Dockerfile
+    image: olion-auth:uts
+    environment:
+      <<: *common-env
+      AUTH_HTTP_ADDR: :8081
+      AUTH_DATABASE_URL: postgres://auth_svc:${AUTH_DB_PASSWORD:-change_me_node1_auth}@postgres:5432/${POSTGRES_DB:-olion_ops}?sslmode=disable
+      AUTH_DB_MAX_CONNS: ${AUTH_DB_MAX_CONNS:-10}
+      HEALTHCHECK_URL: http://127.0.0.1:8081/readyz
+      JWT_KEY_ID: ${JWT_KEY_ID:-olion-2026-11}
+      JWT_PRIVATE_KEY_PEM: ${JWT_PRIVATE_KEY_PEM:-}
+      JWT_PRIVATE_KEY_FILE: ${JWT_PRIVATE_KEY_FILE:-}
+      JWT_ACCESS_TTL: ${JWT_ACCESS_TTL:-15m}
+      REFRESH_TTL: ${REFRESH_TTL:-168h}
+      ACTOR_REF_SECRET: ${ACTOR_REF_SECRET:-}
+      ACTOR_REF_SECRET_FILE: ${ACTOR_REF_SECRET_FILE:-}
+      BCRYPT_COST: ${BCRYPT_COST:-12}
+      PSEUDONYM_COOLDOWN: ${PSEUDONYM_COOLDOWN:-720h}
+      REFRESH_COOKIE_NAME: ${REFRESH_COOKIE_NAME:-olion_rt}
+      REFRESH_COOKIE_PATH: ${REFRESH_COOKIE_PATH:-/api/v1/auth}
+      REFRESH_COOKIE_DOMAIN: ${REFRESH_COOKIE_DOMAIN:-}
+      REFRESH_COOKIE_SECURE: ${REFRESH_COOKIE_SECURE:-false}
+      APP_BASE_URL: ${APP_BASE_URL:-http://localhost:3000}
+      MAIL_TRANSPORT: ${MAIL_TRANSPORT:-file}
+      MAIL_DIR: /tmp/.mail
+      SMTP_ADDR: ${SMTP_ADDR:-}
+      SMTP_FROM: ${SMTP_FROM:-no-reply@olion.local}
+    extra_hosts: *host-gateway
+    depends_on:
+      db-seed:
+        condition: service_completed_successfully
+    healthcheck: *service-healthcheck
+    restart: unless-stopped
+
+  discussion:
+    build:
+      context: ../..
+      dockerfile: services/discussion/Dockerfile
+    image: olion-discussion:uts
+    environment:
+      <<: *common-env
+      DISCUSSION_HTTP_ADDR: :8082
+      DISCUSSION_INTERNAL_ADDR: :8092
+      DISCUSSION_DATABASE_URL: postgres://discussion_svc:${DISCUSSION_DB_PASSWORD:-change_me_node1_discussion}@postgres:5432/${POSTGRES_DB:-olion_ops}?sslmode=disable
+      DISCUSSION_DB_MAX_CONNS: ${DISCUSSION_DB_MAX_CONNS:-10}
+      HEALTHCHECK_URL: http://127.0.0.1:8082/readyz
+      AUTH_JWKS_URL: ${AUTH_JWKS_URL:-http://auth:8081/.well-known/jwks.json}
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY:-change_me_node1_internal_key_at_least_32_chars}
+      REQUEST_TIMEOUT: ${REQUEST_TIMEOUT:-10s}
+    extra_hosts: *host-gateway
+    expose:
+      - "8082"
+      - "8092"
+    depends_on:
+      db-seed:
+        condition: service_completed_successfully
+      auth:
+        condition: service_healthy
+    healthcheck: *service-healthcheck
+    restart: unless-stopped
+
+  moderation:
+    build:
+      context: ../..
+      dockerfile: services/moderation/Dockerfile
+    image: olion-moderation:uts
+    environment:
+      <<: *common-env
+      MODERATION_HTTP_ADDR: :8083
+      MODERATION_DATABASE_URL: postgres://moderation_svc:${MODERATION_DB_PASSWORD:-change_me_node1_moderation}@postgres:5432/${POSTGRES_DB:-olion_ops}?sslmode=disable
+      MODERATION_DB_MAX_CONNS: ${MODERATION_DB_MAX_CONNS:-10}
+      HEALTHCHECK_URL: http://127.0.0.1:8083/readyz
+      AUTH_JWKS_URL: ${AUTH_JWKS_URL:-http://auth:8081/.well-known/jwks.json}
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY:-change_me_node1_internal_key_at_least_32_chars}
+      DISCUSSION_INTERNAL_URL: http://discussion:8092
+      DISCUSSION_TIMEOUT: ${DISCUSSION_TIMEOUT:-5s}
+    extra_hosts: *host-gateway
+    depends_on:
+      db-seed:
+        condition: service_completed_successfully
+      auth:
+        condition: service_healthy
+      discussion:
+        condition: service_healthy
+    healthcheck: *service-healthcheck
+    restart: unless-stopped
+
+  outbox-publisher:
+    build:
+      context: ../..
+      dockerfile: services/outbox-publisher/Dockerfile
+    image: olion-outbox-publisher:uts
+    environment:
+      <<: *common-env
+      OUTBOX_HTTP_ADDR: :8085
+      OUTBOX_DATABASE_URL: postgres://outbox_pub:${OUTBOX_DB_PASSWORD:-change_me_node1_outbox}@postgres:5432/${POSTGRES_DB:-olion_ops}?sslmode=disable
+      HEALTHCHECK_URL: http://127.0.0.1:8085/readyz
+      OUTBOX_DB_MAX_CONN: ${OUTBOX_DB_MAX_CONN:-8}
+      OUTBOX_BATCH_SIZE: ${OUTBOX_BATCH_SIZE:-100}
+      OUTBOX_POLL_INTERVAL: ${OUTBOX_POLL_INTERVAL:-200ms}
+      OUTBOX_BASE_BACKOFF: ${OUTBOX_BASE_BACKOFF:-200ms}
+      OUTBOX_MAX_BACKOFF: ${OUTBOX_MAX_BACKOFF:-30s}
+    extra_hosts: *host-gateway
+    depends_on:
+      db-seed:
+        condition: service_completed_successfully
+    healthcheck: *service-healthcheck
+    restart: unless-stopped
+
+  gateway:
+    build:
+      context: ../..
+      dockerfile: services/gateway/Dockerfile
+    image: olion-gateway:uts
+    environment:
+      <<: *common-env
+      GATEWAY_HTTP_ADDR: :8080
+      HEALTHCHECK_URL: http://127.0.0.1:8080/readyz
+      AUTH_URL: http://auth:8081
+      DISCUSSION_URL: http://discussion:8082
+      MODERATION_URL: http://moderation:8083
+      # Analytics API berjalan di NODE 2 dan dipublikasikan pada :8084.
+      ANALYTICS_URL: ${NODE2_ANALYTICS_URL:-http://host.docker.internal:8084}
+      AUTH_JWKS_URL: ${AUTH_JWKS_URL:-http://auth:8081/.well-known/jwks.json}
+      CORS_ALLOWED_ORIGINS: ${WEB_ORIGIN:-http://localhost:3000}
+      TRUST_PROXY: ${TRUST_PROXY:-false}
+      PROXY_TIMEOUT: ${PROXY_TIMEOUT:-15s}
+      RATE_AUTH_LIMIT: ${RATE_AUTH_LIMIT:-10}
+      RATE_AUTH_WINDOW: ${RATE_AUTH_WINDOW:-15m}
+      RATE_EMAIL_LIMIT: ${RATE_EMAIL_LIMIT:-5}
+      RATE_EMAIL_WINDOW: ${RATE_EMAIL_WINDOW:-15m}
+      RATE_WRITE_LIMIT: ${RATE_WRITE_LIMIT:-30}
+      RATE_WRITE_WINDOW: ${RATE_WRITE_WINDOW:-1m}
+      RATE_SEARCH_LIMIT: ${RATE_SEARCH_LIMIT:-30}
+      RATE_SEARCH_WINDOW: ${RATE_SEARCH_WINDOW:-1m}
+      RATE_READ_LIMIT: ${RATE_READ_LIMIT:-120}
+      RATE_READ_WINDOW: ${RATE_READ_WINDOW:-1m}
+    extra_hosts: *host-gateway
+    ports:
+      - "${GATEWAY_PORT:-8080}:8080"
+    depends_on:
+      auth:
+        condition: service_healthy
+      discussion:
+        condition: service_healthy
+      moderation:
+        condition: service_healthy
+    healthcheck: *service-healthcheck
+    restart: unless-stopped
+
+volumes:
+  pgdata:
