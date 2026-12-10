@@ -43,6 +43,7 @@ services:
         set -e
         rpk topic create olion.domain.events.v1 --brokers redpanda:9092 -p 3 -r 1 -c cleanup.policy=delete -c retention.ms=604800000 || true
         rpk topic create olion.system.logs.v1 --brokers redpanda:9092 -p 3 -r 1 -c cleanup.policy=delete -c retention.ms=259200000 || true
+        rpk topic create olion.cdc.audit.v1 --brokers redpanda:9092 -p 1 -r 1 -c cleanup.policy=delete -c retention.ms=604800000 || true
         rpk topic list --brokers redpanda:9092
         echo "TOPICS_READY"
     restart: "no"
@@ -65,6 +66,21 @@ services:
       retries: 20
       start_period: 20s
 
+  postgres-dwh:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: olion_dwh
+      POSTGRES_USER: olion_dwh
+      POSTGRES_PASSWORD: olion_dwh
+    ports:
+      - "5434:5432"
+    volumes:
+      - dwh_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U olion_dwh -d olion_dwh"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
 
   airflow:
     image: apache/airflow:2.9.3-python3.11
@@ -72,6 +88,8 @@ services:
       kafka-init:
         condition: service_completed_successfully
       minio:
+        condition: service_healthy
+      postgres-dwh:
         condition: service_healthy
     environment:
       AIRFLOW__CORE__EXECUTOR: SequentialExecutor
@@ -84,8 +102,10 @@ services:
       _AIRFLOW_WWW_USER_USERNAME: airflow
       _AIRFLOW_WWW_USER_PASSWORD: airflow
       KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
-      KAFKA_TOPIC: olion.domain.events.v1
-      KAFKA_CONSUMER_GROUP: olion-lakehouse-bronze
+      KAFKA_TOPIC_DOMAIN: olion.domain.events.v1
+      KAFKA_TOPIC_LOGS: olion.system.logs.v1
+      KAFKA_TOPIC_CDC: olion.cdc.audit.v1
+      KAFKA_CONSUMER_GROUP: olion-uts-bronze-loader
       MINIO_ENDPOINT: minio:9000
       MINIO_ACCESS_KEY: minioadmin
       MINIO_SECRET_KEY: minioadmin
@@ -93,17 +113,27 @@ services:
       MINIO_BUCKET: lake
       PIPELINE_DATE: "2026-12-05"
       LOCAL_DATA_DIR: /opt/airflow/lake-data
-      PIP_ADDITIONAL_REQUIREMENTS: "duckdb==1.1.3 polars==1.14.0 pyarrow==17.0.0 pandas==2.2.3 kafka-python==2.0.2 minio==7.2.10 matplotlib==3.9.2"
+      DWH_HOST: postgres-dwh
+      DWH_PORT: "5432"
+      DWH_DB: olion_dwh
+      DWH_USER: olion_dwh
+      DWH_PASSWORD: olion_dwh
+      DWH_SCHEMA: gold
+      PIP_ADDITIONAL_REQUIREMENTS: "duckdb==1.1.3 pyarrow==17.0.0 pandas==2.2.3 kafka-python==2.0.2 minio==7.2.10 psycopg2-binary==2.9.9 scikit-learn==1.5.2 matplotlib==3.9.2"
     volumes:
       - ./dags:/opt/airflow/dags
       - ./src:/opt/airflow/src
+      - ./ingestion:/opt/airflow/ingestion
+      - ./transform:/opt/airflow/transform
+      - ./checks:/opt/airflow/checks
+      - ./ml:/opt/airflow/ml
       - ./scripts:/opt/airflow/scripts
       - ./output:/opt/airflow/output
       - ./airflow/logs:/opt/airflow/logs
       - airflow_data:/opt/airflow
       - lake_data:/opt/airflow/lake-data
     ports:
-      - "8080:8080"
+      - "8085:8080"
     command: >
       bash -c "airflow db migrate &&
       airflow users create --username airflow --password airflow --firstname Data --lastname Engineer --role Admin --email de@olion.local || true &&
@@ -114,11 +144,75 @@ services:
       interval: 15s
       timeout: 10s
       retries: 30
-      start_period: 60s
+      start_period: 90s
+
+  dashboard:
+    image: python:3.11-slim
+    depends_on:
+      minio:
+        condition: service_healthy
+      postgres-dwh:
+        condition: service_healthy
+    working_dir: /app
+    environment:
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+      MINIO_SECURE: "false"
+      MINIO_BUCKET: lake
+      LOCAL_DATA_DIR: /app/.lake
+      DWH_HOST: postgres-dwh
+      DWH_PORT: "5432"
+      DWH_DB: olion_dwh
+      DWH_USER: olion_dwh
+      DWH_PASSWORD: olion_dwh
+      DWH_SCHEMA: gold
+      PIPELINE_DATE: "2026-12-05"
+    volumes:
+      - ./dashboard:/app/dashboard
+      - ./src:/app/src
+      - lake_data:/app/.lake
+    ports:
+      - "8501:8501"
+    command: >
+      bash -c "pip install --no-cache-dir streamlit==1.39.0 pandas==2.2.3 duckdb==1.1.3 pyarrow==17.0.0 minio==7.2.10 psycopg2-binary==2.9.9 plotly==5.24.1 scikit-learn==1.5.2 &&
+      streamlit run dashboard/app.py --server.port=8501 --server.address=0.0.0.0 --server.headless=true"
+
+  ml-service:
+    image: python:3.11-slim
+    depends_on:
+      minio:
+        condition: service_healthy
+      postgres-dwh:
+        condition: service_healthy
+    working_dir: /app
+    environment:
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+      MINIO_SECURE: "false"
+      MINIO_BUCKET: lake
+      LOCAL_DATA_DIR: /app/.lake
+      DWH_HOST: postgres-dwh
+      DWH_PORT: "5432"
+      DWH_DB: olion_dwh
+      DWH_USER: olion_dwh
+      DWH_PASSWORD: olion_dwh
+      DWH_SCHEMA: gold
+      PIPELINE_DATE: "2026-12-05"
+    volumes:
+      - ./ml:/app/ml
+      - ./src:/app/src
+      - lake_data:/app/.lake
+    ports:
+      - "8502:8502"
+    command: >
+      bash -c "pip install --no-cache-dir streamlit==1.39.0 pandas==2.2.3 duckdb==1.1.3 pyarrow==17.0.0 minio==7.2.10 psycopg2-binary==2.9.9 plotly==5.24.1 scikit-learn==1.5.2 &&
+      streamlit run ml/app.py --server.port=8502 --server.address=0.0.0.0 --server.headless=true"
 
 volumes:
   redpanda_data:
   minio_data:
   airflow_data:
   lake_data:
-
+  dwh_data:

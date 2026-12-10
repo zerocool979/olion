@@ -1,0 +1,87 @@
+﻿name: olion-node3-serving-ml
+
+# Node 3 (Person 3): Dashboard Analytics UI + ML Anomaly Service UI + (optional) Frontend
+# Connects to Node 2 MinIO/DWH over LAN/Tailscale.
+# Run: docker compose -f docker-compose.node3-serving-ml.yml --env-file .env.node3 up -d
+
+services:
+  dashboard:
+    image: python:3.11-slim
+    working_dir: /app
+    environment:
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT:-100.x.y.z:9000}
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-minioadmin}
+      MINIO_SECURE: "false"
+      MINIO_BUCKET: ${MINIO_BUCKET:-lake}
+      LOCAL_DATA_DIR: /app/.lake
+      DWH_HOST: ${DWH_HOST:-100.x.y.z}
+      DWH_PORT: ${DWH_PORT:-5434}
+      DWH_DB: ${DWH_DB:-olion_dwh}
+      DWH_USER: ${DWH_USER:-olion_dwh}
+      DWH_PASSWORD: ${DWH_PASSWORD:-olion_dwh}
+      DWH_SCHEMA: gold
+      PIPELINE_DATE: ${PIPELINE_DATE:-2026-12-05}
+    volumes:
+      - ../dashboard:/app/dashboard
+      - ../src:/app/src
+      - lake_cache:/app/.lake
+    ports:
+      - "8501:8501"
+    command: >
+      bash -c "pip install --no-cache-dir streamlit==1.39.0 pandas==2.2.3 duckdb==1.1.3 pyarrow==17.0.0 minio==7.2.10 psycopg2-binary==2.9.9 plotly==5.24.1 scikit-learn==1.5.2 &&
+      streamlit run dashboard/app.py --server.port=8501 --server.address=0.0.0.0 --server.headless=true"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8501/_stcore/health')\" || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 60s
+
+  ml-service:
+    image: python:3.11-slim
+    working_dir: /app
+    environment:
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT:-100.x.y.z:9000}
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-minioadmin}
+      MINIO_SECURE: "false"
+      MINIO_BUCKET: ${MINIO_BUCKET:-lake}
+      LOCAL_DATA_DIR: /app/.lake
+      DWH_HOST: ${DWH_HOST:-100.x.y.z}
+      DWH_PORT: ${DWH_PORT:-5434}
+      DWH_DB: ${DWH_DB:-olion_dwh}
+      DWH_USER: ${DWH_USER:-olion_dwh}
+      DWH_PASSWORD: ${DWH_PASSWORD:-olion_dwh}
+      DWH_SCHEMA: gold
+      PIPELINE_DATE: ${PIPELINE_DATE:-2026-12-05}
+    volumes:
+      - ../ml:/app/ml
+      - ../src:/app/src
+      - lake_cache:/app/.lake
+    ports:
+      - "8502:8502"
+    command: >
+      bash -c "pip install --no-cache-dir streamlit==1.39.0 pandas==2.2.3 duckdb==1.1.3 pyarrow==17.0.0 minio==7.2.10 psycopg2-binary==2.9.9 plotly==5.24.1 scikit-learn==1.5.2 &&
+      streamlit run ml/app.py --server.port=8502 --server.address=0.0.0.0 --server.headless=true"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8502/_stcore/health')\" || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 60s
+
+  # Optional: run OLION frontend on Node 3 (requires Node 1 gateway reachable)
+  # frontend:
+  #   image: node:20-alpine
+  #   working_dir: /app
+  #   environment:
+  #     NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-http://100.x.y.z:8080}
+  #   volumes:
+  #     - ../../apps/web:/app
+  #   ports:
+  #     - "3000:3000"
+  #   command: sh -c "npm install && npm run dev -- -H 0.0.0.0 -p 3000"
+
+volumes:
+  lake_cache:

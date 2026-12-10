@@ -1,0 +1,142 @@
+﻿name: olion-node2-data-platform
+
+# Node 2 (Person 2): Kafka ingestion consumer, MinIO lake, Airflow, PostgreSQL DWH
+# Connects to Node 1 Kafka (and optionally Node 1 Postgres for CDC snapshot) over LAN/Tailscale.
+# Run: docker compose -f docker-compose.node2-data-platform.yml --env-file .env.node2 up -d
+
+services:
+  redpanda:
+    image: redpandadata/redpanda:v24.2.10
+    profiles: ["local-kafka"]
+    command:
+      - redpanda
+      - start
+      - --kafka-addr
+      - internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr
+      - internal://redpanda:9092,external://localhost:19092
+      - --mode
+      - dev-container
+      - --smp
+      - "1"
+    ports:
+      - "19092:19092"
+    volumes:
+      - redpanda_data:/var/lib/redpanda/data
+
+  minio:
+    image: bitnamilegacy/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+
+  minio-init:
+    image: minio/mc:RELEASE.2024-10-08T09-37-26Z
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        mc alias set local http://minio:9000 ${MINIO_ROOT_USER:-minioadmin} ${MINIO_ROOT_PASSWORD:-minioadmin}
+        mc mb -p local/${MINIO_BUCKET:-lake} || true
+        echo "MINIO_READY"
+
+  postgres-dwh:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${DWH_DB:-olion_dwh}
+      POSTGRES_USER: ${DWH_USER:-olion_dwh}
+      POSTGRES_PASSWORD: ${DWH_PASSWORD:-olion_dwh}
+    ports:
+      - "5434:5432"
+    volumes:
+      - dwh_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DWH_USER:-olion_dwh} -d ${DWH_DB:-olion_dwh}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  airflow:
+    image: apache/airflow:2.9.3-python3.11
+    depends_on:
+      minio:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+      postgres-dwh:
+        condition: service_healthy
+    environment:
+      AIRFLOW__CORE__EXECUTOR: SequentialExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: sqlite:////opt/airflow/airflow.db
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+      AIRFLOW__API__AUTH_BACKENDS: airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session
+      _AIRFLOW_WWW_USER_USERNAME: ${AIRFLOW_USER:-airflow}
+      _AIRFLOW_WWW_USER_PASSWORD: ${AIRFLOW_PASSWORD:-airflow}
+      # Point to Node 1 Kafka (Tailscale/LAN IP) in real 3-node demo:
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-100.x.y.z:19092}
+      KAFKA_TOPIC_DOMAIN: ${KAFKA_TOPIC_DOMAIN:-olion.domain.events.v1}
+      KAFKA_TOPIC_LOGS: ${KAFKA_TOPIC_LOGS:-olion.system.logs.v1}
+      KAFKA_TOPIC_CDC: ${KAFKA_TOPIC_CDC:-olion.cdc.audit.v1}
+      KAFKA_CONSUMER_GROUP: ${KAFKA_CONSUMER_GROUP:-olion-uts-bronze-loader}
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      MINIO_SECURE: "false"
+      MINIO_BUCKET: ${MINIO_BUCKET:-lake}
+      PIPELINE_DATE: ${PIPELINE_DATE:-2026-12-05}
+      LOCAL_DATA_DIR: /opt/airflow/lake-data
+      DWH_HOST: postgres-dwh
+      DWH_PORT: "5432"
+      DWH_DB: ${DWH_DB:-olion_dwh}
+      DWH_USER: ${DWH_USER:-olion_dwh}
+      DWH_PASSWORD: ${DWH_PASSWORD:-olion_dwh}
+      DWH_SCHEMA: gold
+      PIP_ADDITIONAL_REQUIREMENTS: "duckdb==1.1.3 pyarrow==17.0.0 pandas==2.2.3 kafka-python==2.0.2 minio==7.2.10 psycopg2-binary==2.9.9 scikit-learn==1.5.2 matplotlib==3.9.2"
+    volumes:
+      - ../dags:/opt/airflow/dags
+      - ../src:/opt/airflow/src
+      - ../ingestion:/opt/airflow/ingestion
+      - ../transform:/opt/airflow/transform
+      - ../checks:/opt/airflow/checks
+      - ../ml:/opt/airflow/ml
+      - ../scripts:/opt/airflow/scripts
+      - ../output:/opt/airflow/output
+      - ./airflow/logs:/opt/airflow/logs
+      - airflow_data:/opt/airflow
+      - lake_data:/opt/airflow/lake-data
+    ports:
+      - "8085:8080"
+    command: >
+      bash -c "airflow db migrate &&
+      airflow users create --username ${AIRFLOW_USER:-airflow} --password ${AIRFLOW_PASSWORD:-airflow} --firstname Data --lastname Engineer --role Admin --email de@olion.local || true &&
+      (airflow scheduler & ) &&
+      exec airflow webserver"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8080/health || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 30
+      start_period: 90s
+
+volumes:
+  redpanda_data:
+  minio_data:
+  airflow_data:
+  lake_data:
+  dwh_data:
+
+

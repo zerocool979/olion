@@ -100,3 +100,8 @@ Hasil aktual dan batasannya ada di [docs/testing-report.md](docs/testing-report.
 
 > Migrasi produksi **tidak dijalankan** dalam pekerjaan ini. Tidak ada akun
 > demo yang boleh digunakan atau di-seed di production.
+
+## Data Platform (UTS Data Engineering)
+
+Dokumentasi pipeline data (Kafka ingestion, Medallion Bronze/Silver/Gold, Airflow, DQ, DWH, Dashboard, ML) ada di:
+- [data-platform/README.md](data-platform/README.md)
